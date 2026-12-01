@@ -201,6 +201,50 @@ diagOpenRouter.get('/', async (req: Request, res: Response) => {
       res.json(out);
       return;
     }
+    // AUDITORÍA DEL DETECTOR DE RECHAZOS (16/08): réplica SOLO LECTURA de la regla nueva del
+    // detector (invoice del último intento + pagos reales del período), pero mostrando LA EVIDENCIA
+    // de cada baulera: qué dijo el invoice, qué pagos reales hubo ese mes, y por qué se marca (o
+    // no). Para revisar una por una las rojas del Inventario ANTES de mandar links de deuda.
+    // ?what=rechazos            → todas las subs vivas con código de baulera
+    // ?what=rechazos&code=A2-010 → solo esa
+    if (what === 'rechazos') {
+      const soloCode = canon(String(req.query['code'] || ''));
+      const [auth, paus] = await Promise.all([searchSubscriptions('authorized'), searchSubscriptions('paused')]);
+      const vivas = [...auth, ...paus].filter((s) => !!codigoDeRef(s.externalReference) && (!soloCode || codigoDeRef(s.externalReference) === soloCode));
+      const filas: unknown[] = [];
+      const CONC = 3;
+      for (let i = 0; i < vivas.length; i += CONC) {
+        await Promise.all(vivas.slice(i, i + CONC).map(async (s) => {
+          const code = codigoDeRef(s.externalReference);
+          const ap = await mpGet(`/authorized_payments/search?preapproval_id=${encodeURIComponent(s.id)}`) as { results?: Array<Record<string, unknown>> };
+          const rows = (ap.results || []).slice().sort((a, b) => String(b['date_created'] || '').localeCompare(String(a['date_created'] || '')));
+          const last = rows[0];
+          if (!last) { filas.push({ baulera: code, sub: s.id, estadoSub: s.status, monto: s.amount, veredicto: 'SIN DATO (sin intentos)', invoice: null, pagosDelMes: [] }); return; }
+          const per = String(last['date_created'] || '').slice(0, 7);
+          const pay = (last['payment'] as Record<string, unknown>) || {};
+          const invoice = { fecha: String(last['date_created'] || '').slice(0, 10), estado: last['status'], pago: pay['status'] || null, detalle: pay['status_detail'] || null, monto: last['transaction_amount'] };
+          // pagos REALES del período
+          const pg = await mpGet(`/v1/payments/search?external_reference=${encodeURIComponent(s.externalReference)}&sort=date_created&criteria=desc&limit=30`) as { results?: Array<Record<string, unknown>> };
+          const delMes = (pg.results || []).filter((p) => String(p['date_approved'] || p['date_created'] || '').slice(0, 7) === per)
+            .map((p) => ({ fecha: String(p['date_approved'] || p['date_created'] || '').slice(0, 10), monto: p['transaction_amount'], estado: p['status'], detalle: p['status_detail'] }));
+          const aprobado = delMes.find((p) => p.estado === 'approved');
+          const inv = String(last['status']); const ps = String(pay['status'] || '');
+          // Misma regla que el detector (16/08): el pago APROBADO dentro del invoice manda (no depende
+          // de matchear referencias); si no, se busca aprobado en los pagos reales del mes; si no hay
+          // y el invoice está rejected/recycling/processed → RECHAZADO.
+          const rechazoInvoice = ps === 'rejected' || inv === 'recycling' || inv === 'processed';
+          let veredicto = 'AL DIA';
+          if (ps === 'approved' || ps === 'refunded') veredicto = 'AL DIA';
+          else if (aprobado) veredicto = 'AL DIA (reintento entró)';
+          else if (rechazoInvoice) veredicto = 'RECHAZADO';
+          else veredicto = `AL DIA? (invoice ${inv}/${ps} sin pago aprobado en ${per} — revisar)`;
+          filas.push({ baulera: code, sub: s.id, estadoSub: s.status, monto: s.amount, periodo: per, veredicto, invoice, pagosDelMes: delMes, pagoAprobado: aprobado || null });
+        }));
+      }
+      const rech = (filas as Array<{ veredicto: string }>).filter((f) => f.veredicto.startsWith('RECHAZADO'));
+      res.json({ subsRevisadas: vivas.length, rechazadas: rech.length, filas: (filas as Array<{ baulera: string }>).sort((a, b) => a.baulera.localeCompare(b.baulera)) });
+      return;
+    }
     // Reserva por id.
     if (what === 'reserva') {
       const snap = await db.collection('reservations').doc(String(req.query['id'] || '')).get();
