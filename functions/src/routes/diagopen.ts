@@ -3,11 +3,14 @@ import { db } from '../config/firebase';
 import { getPreapprovalDetail, searchSubscriptions } from '../services/mercadopago.service';
 import { getPricingByM2 } from '../services/pricing.service';
 import { canon, codigoDeRef } from '../utils/bauleraCode';
+import { requireDiagToken } from './diag';
 
-// CONSOLA DE DIAGNÓSTICO — ABIERTA, SOLO LECTURA (pedido Lucas 17/07, mientras la web está en obra).
-// CERO escritura: solo GET/consultas a Firestore y a MP. Path poco conocido. Se cierra cuando Lucas
-// diga (sacar el import + app.use de index.ts + este archivo). Reemplazo del curl temporal a mano.
+// CONSOLA DE DIAGNÓSTICO — SOLO LECTURA. Nació abierta (pedido Lucas 17/07); desde 01/12/2026 exige
+// el mismo token que /diag (header x-diag-token = SYNC_TOKEN). El repo es público: un "path poco
+// conocido" no protege nada. CERO escritura: solo GET/consultas a Firestore y a MP.
+// El candado va DENTRO del router (no solo en index.ts) para que no se pueda montar sin él.
 export const diagOpenRouter = Router();
+diagOpenRouter.use(requireDiagToken);
 
 const MP = 'https://api.mercadopago.com';
 // canon/codigoDeRef: criterio ÚNICO de igualdad de código (utils/bauleraCode). Antes esta consola

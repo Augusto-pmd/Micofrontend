@@ -1,4 +1,4 @@
-import { Router, Request, Response } from 'express';
+import { Router, Request, Response, NextFunction } from 'express';
 import { db } from '../config/firebase';
 import { canon } from '../utils/bauleraCode';
 
@@ -15,13 +15,16 @@ const MP = 'https://api.mercadopago.com';
 // Guard: exige el token correcto en el header. Reusa SYNC_TOKEN (el secret del import de la planilla)
 // porque es el único ya autorizado para la función — crear un secret nuevo requería un permiso IAM
 // que la cuenta no tiene (16/07). El token viaja en el HEADER (x-diag-token), nunca en la URL.
-diagRouter.use((req: Request, res: Response, next) => {
+// Exportado: es el MISMO candado de la consola /kx7m-consola (diagopen.ts). Un solo guard para
+// todas las consolas de diagnóstico, así ninguna vuelve a quedar abierta por error.
+export function requireDiagToken(req: Request, res: Response, next: NextFunction): void {
   const expected = process.env['SYNC_TOKEN'];
   if (!expected) { res.status(503).json({ error: 'diag deshabilitado (sin token)' }); return; }
   const got = req.header('x-diag-token') || '';
   if (got !== expected) { res.status(401).json({ error: 'token invalido' }); return; }
   next();
-});
+}
+diagRouter.use(requireDiagToken);
 
 async function mpGet(path: string): Promise<unknown> {
   const tok = process.env['MP_ACCESS_TOKEN'];
