@@ -23,7 +23,7 @@ jest.mock('../src/services/pricing.service', () => ({
 import { db } from '../src/config/firebase';
 import { adminReservationsRouter } from '../src/routes/admin/reservations';
 import { mpWebhookRouter } from '../src/routes/webhooks/mercadopago';
-import { finDePeriodo, liberarBajasVencidas } from '../src/services/bajas.service';
+import { finDePeriodo, vencerBajas } from '../src/services/bajas.service';
 import { recordTariffSnapshot, loadTablas } from '../src/services/deudaCompleta.service';
 import { debtsByBaulera, markDebtPaid } from '../src/services/debts.service';
 import { hoyAR } from '../src/services/transfer.service';
@@ -94,23 +94,25 @@ describe('baja con fecha', () => {
     expect(res.body).toMatchObject({ roomFreed: true, ocupaHasta: null });
     expect(await room()).toMatchObject({ status: 'available', heldByReservationId: null });
   });
-  it('antes de la fecha no se libera; al día siguiente se libera sola y deja rastro', async () => {
+  it('antes de la fecha no cambia; al día siguiente pasa a PAGO PENDIENTE (no se libera sola) y deja rastro', async () => {
     await clienteActivo();
     await request(app).post('/r/MC-1/cancel').send({});
-    expect(await liberarBajasVencidas(finMes, true)).toEqual([]); // el último día todavía es suya
-    expect((await room())['status']).toBe('occupied');
+    expect(await vencerBajas(finMes, true)).toEqual([]); // el último día todavía es suya
+    expect((await room())['pagoPendiente']).toBeUndefined();
     const diaSiguiente = new Date(Date.parse(finMes + 'T12:00:00Z') + 86400000).toISOString().slice(0, 10);
-    expect(await liberarBajasVencidas(diaSiguiente, true)).toEqual(['A1-007']);
-    expect(await room()).toMatchObject({ status: 'available', customerId: null, currentTenant: null, reservationId: null, tenantEmail: null, bajaProgramada: null });
-    expect((await db.collection('customers').doc('c1').get()).data()).toMatchObject({ bauleraCodigo: null, storageRoomId: null });
-    expect(await acciones()).toContain('baja_liberada_automatica');
-    expect(await liberarBajasVencidas(diaSiguiente, true)).toEqual([]); // repetir no hace nada
+    expect(await vencerBajas(diaSiguiente, true)).toEqual(['A1-007']);
+    // Sigue ocupada por la misma persona: no se ofrece ni se puede vender.
+    expect(await room()).toMatchObject({ status: 'occupied', customerId: 'c1', currentTenant: 'Ana Prueba', reservationId: 'MC-1', tenantEmail: 'ana@test.com', bajaProgramada: null, bajaReservationId: null, pagoPendiente: true, pagoPendienteDesde: diaSiguiente, pagoPendienteMotivo: 'baja_vencida' });
+    expect((await db.collection('customers').doc('c1').get()).data()).toMatchObject({ bauleraCodigo: 'A1-007', storageRoomId: 'r1' });
+    expect(await acciones()).toContain('baja_vencida_pago_pendiente');
+    expect(await acciones()).not.toContain('baja_liberada_automatica');
+    expect(await vencerBajas(diaSiguiente, true)).toEqual([]); // repetir no hace nada
   });
-  it('si el cliente volvió a estar activo, NO se libera', async () => {
+  it('si el cliente volvió a estar activo, NO se marca', async () => {
     await clienteActivo();
     await request(app).post('/r/MC-1/cancel').send({});
     await db.collection('reservations').doc('MC-1').update({ status: 'active' });
-    expect(await liberarBajasVencidas('2099-01-01', true)).toEqual([]);
+    expect(await vencerBajas('2099-01-01', true)).toEqual([]);
     expect(await room()).toMatchObject({ status: 'occupied', currentTenant: 'Ana Prueba', bajaProgramada: null });
     expect(await acciones()).toContain('baja_programada_descartada');
   });
@@ -118,7 +120,7 @@ describe('baja con fecha', () => {
     await clienteActivo();
     await request(app).post('/r/MC-1/cancel').send({});
     await db.collection('storageRooms').doc('r1').update({ reservationId: 'MC-2', currentTenant: 'Otro Cliente', customerId: 'c2' });
-    expect(await liberarBajasVencidas('2099-01-01', true)).toEqual([]);
+    expect(await vencerBajas('2099-01-01', true)).toEqual([]);
     expect(await room()).toMatchObject({ status: 'occupied', currentTenant: 'Otro Cliente', reservationId: 'MC-2', bajaProgramada: null });
   });
   it('"Liberar baulera" sigue liberando en el acto y borra la fecha de baja', async () => {

@@ -5,7 +5,9 @@ import { hoyAR } from './transfer.service';
 // BAJA CON FECHA (02/12/2026, pedido Augusto — caso A3-039). Antes, toda baja liberaba la baulera
 // en el acto y el equipo la bloqueaba a mano para que no se vendiera con las cosas del cliente
 // adentro. Ahora: al darse de baja un cliente ACTIVO, el cobro se corta igual que siempre, pero la
-// baulera queda OCUPADA hasta el fin del período y después SE LIBERA SOLA (decisión de Augusto).
+// baulera queda OCUPADA hasta el fin del período. Vencida esa fecha NO se libera sola (cambio del
+// mismo día, caso A0-011: el sistema no puede saber si el cliente retiró sus cosas): pasa a
+// OCUPADA · PAGO PENDIENTE, y una persona decide entre mandarle un link de suscripción o liberarla.
 //  - Débito mensual: hasta el último día del mes de la baja.
 //  - Pago por adelantado (pago único / transferencia): hasta el último día que pagó.
 //  - "Liberar baulera" (Inventario) sigue liberando en el acto: es para cuando el cliente ya se fue.
@@ -63,6 +65,7 @@ export async function desanexarInquilinoDeBaulera(
     status: 'available', customerId: null, currentTenant: null, contractNumber: null,
     tenantEmail: null, tenantDni: null, paymentMethod: null,
     bajaProgramada: null, bajaReservationId: null,
+    pagoPendiente: null, pagoPendienteDesde: null, pagoPendienteMotivo: null, resuscripcion: null,
     reservationId: null, heldUntil: null, heldByReservationId: null, holdIndefinido: null,
     updatedAt: new Date().toISOString(),
   }, { merge: true });
@@ -88,15 +91,15 @@ export async function programarBaja(reservation: { id: string; storageRoomId?: s
   return hasta;
 }
 
-// Libera las bauleras cuya baja ya venció (fecha anterior a hoy). Se llama sola cada vez que la web
-// o el panel consultan disponibilidad, como mucho una vez cada 10 minutos. Solo libera si la
-// baulera sigue ocupada por la MISMA venta y esa venta sigue dada de baja: si en el medio el
-// cliente volvió o la baulera se reasignó, no toca al ocupante y solo quita la marca.
+// Bajas cuya fecha ya venció (anterior a hoy): la baulera pasa a OCUPADA · PAGO PENDIENTE. No se
+// libera sola. Corre cada vez que la web o el panel consultan disponibilidad, como mucho una vez
+// cada 10 minutos. Solo marca si la baulera sigue ocupada por la MISMA venta y esa venta sigue dada
+// de baja: si en el medio el cliente volvió o la baulera se reasignó, solo quita la fecha de baja.
 let ultimaPasada = 0;
-export async function liberarBajasVencidas(hoy: string = hoyAR(), forzar = false): Promise<string[]> {
+export async function vencerBajas(hoy: string = hoyAR(), forzar = false): Promise<string[]> {
   if (!forzar && Date.now() - ultimaPasada < 10 * 60_000) return [];
   ultimaPasada = Date.now();
-  const liberadas: string[] = [];
+  const pasadas: string[] = [];
   const snap = await db.collection('storageRooms').where('bajaProgramada', '<', hoy).get();
   for (const d of snap.docs) {
     const room = d.data() as Record<string, unknown>;
@@ -111,10 +114,19 @@ export async function liberarBajasVencidas(hoy: string = hoyAR(), forzar = false
         await logAudit({ actor: 'sistema', via: 'sistema', action: 'baja_programada_descartada', entity: 'storageRoom', entityId: d.id, detail: { baulera: room['space'] || null, motivo: !sigueDeBaja ? 'la venta volvió a estar activa' : 'la baulera ya no la ocupa esa venta' } });
         continue;
       }
-      const desanexados = await desanexarInquilinoDeBaulera(d.ref, room);
-      liberadas.push(String(room['space'] || d.id));
-      await logAudit({ actor: 'sistema', via: 'sistema', action: 'baja_liberada_automatica', entity: 'storageRoom', entityId: d.id, detail: { baulera: room['space'] || null, vencia: room['bajaProgramada'], ocupanteAnterior: room['currentTenant'] || null, reservationId: resId || null, customersDesanexados: desanexados } });
-    } catch (e) { console.error(`[bajas] no se pudo liberar ${d.id}:`, e); }
+      // Debe desde el día siguiente al último que tenía pago.
+      const desde = new Date(Date.parse(String(room['bajaProgramada']) + 'T12:00:00Z') + 86400000).toISOString().slice(0, 10);
+      // En una transacción: si justo la liberaron o la reasignaron, no se pisa.
+      const marcada = await db.runTransaction(async (tx) => {
+        const cur = (await tx.get(d.ref)).data() as Record<string, unknown> | undefined;
+        if (!cur || cur['status'] !== 'occupied' || cur['bajaProgramada'] !== room['bajaProgramada'] || String(cur['bajaReservationId'] || '') !== resId) return false;
+        tx.update(d.ref, { pagoPendiente: true, pagoPendienteDesde: desde, pagoPendienteMotivo: 'baja_vencida', bajaProgramada: null, bajaReservationId: null, updatedAt: new Date().toISOString() });
+        return true;
+      });
+      if (!marcada) continue;
+      pasadas.push(String(room['space'] || d.id));
+      await logAudit({ actor: 'sistema', via: 'sistema', action: 'baja_vencida_pago_pendiente', entity: 'storageRoom', entityId: d.id, detail: { baulera: room['space'] || null, vencia: room['bajaProgramada'], ocupante: room['currentTenant'] || null, reservationId: resId || null } });
+    } catch (e) { console.error(`[bajas] no se pudo pasar ${d.id} a pago pendiente:`, e); }
   }
-  return liberadas;
+  return pasadas;
 }

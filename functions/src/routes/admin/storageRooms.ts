@@ -1,5 +1,5 @@
 import { Router, Request, Response } from 'express';
-import { liberarBajasVencidas } from '../../services/bajas.service';
+import { vencerBajas } from '../../services/bajas.service';
 import { vencerLinks } from '../../services/vencimientoLinks.service';
 import { db } from '../../config/firebase';
 import { verifyToken } from '../../middleware/verifyToken';
@@ -78,7 +78,7 @@ storageRoomsRouter.get('/', verifyToken, async (req: Request, res: Response) => 
     const buildingId = req.query['buildingId'] as string | undefined;
     const search = (req.query['search'] as string | undefined)?.toLowerCase();
 
-    await liberarBajasVencidas().catch((e) => console.error('[bajas] liberación automática falló:', e));
+    await vencerBajas().catch((e) => console.error('[bajas] vencimiento de bajas falló:', e));
     await vencerLinks().catch((e) => console.error('[links-48h] vencimiento falló:', e));
     const buildings = await getBuildingMap();
 

@@ -1,6 +1,6 @@
 import { db } from '../config/firebase';
 import { Reservation } from '../models/reservation.model';
-import { liberarBajasVencidas } from './bajas.service';
+import { vencerBajas } from './bajas.service';
 import { vencerLinks } from './vencimientoLinks.service';
 
 const HOLD_MINUTES = 20;
@@ -10,8 +10,8 @@ const HOLD_MINUTES = 20;
 // tomada hasta que el staff aprieta "Dar de baja" en Ventas en curso (proceso de Lucas: una baulera
 // con link mandado no se vuelve a ofrecer hasta saber si el cliente contrata o no).
 export async function releaseExpiredHolds(branchId?: string): Promise<number> {
-  // Bajas con fecha ya vencida: la baulera vuelve a estar disponible (ver bajas.service).
-  await liberarBajasVencidas().catch((e) => console.error('[bajas] liberación automática falló:', e));
+  // Bajas con fecha ya vencida: la baulera pasa a ocupada con pago pendiente (ver bajas.service).
+  await vencerBajas().catch((e) => console.error('[bajas] vencimiento de bajas falló:', e));
   // Links de venta con más de 48 h sin pagar: se caen y sueltan la baulera (ver vencimientoLinks.service).
   await vencerLinks().catch((e) => console.error('[links-48h] vencimiento falló:', e));
   const nowIso = new Date().toISOString();

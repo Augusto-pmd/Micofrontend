@@ -114,7 +114,9 @@ export async function registerTransfer(i: TransferInput): Promise<Transfer> {
     };
     refs.forEach((r, k) => tx.set(r, { occupancy, period: periods[k], transferId: id, roomId: i.roomId }));
     tx.set(payments().doc(id), { ...t, receivedAt: Timestamp.now() });
-    if (i.markRoom) tx.update(roomRef, { paymentMethod: 'transferencia', updatedAt: new Date().toISOString() });
+    // Si estaba con pago pendiente y la transferencia cubre el mes en curso, queda al día.
+    const alDia = !!room['pagoPendiente'] && periods.includes(hoyAR().slice(0, 7));
+    if (i.markRoom || alDia) tx.update(roomRef, { ...(i.markRoom ? { paymentMethod: 'transferencia' } : {}), ...(alDia ? { pagoPendiente: null, pagoPendienteDesde: null, pagoPendienteMotivo: null } : {}), updatedAt: new Date().toISOString() });
     return t;
   });
 }

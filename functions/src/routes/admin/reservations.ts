@@ -840,7 +840,7 @@ adminReservationsRouter.post('/:id/cancel', requireAuth, async (req, res: Respon
     // 16/07 + fix 05/08): si queda un puntero vivo, el fallback de la ficha trae los datos del
     // inquilino anterior. Ver desanexarInquilinoDeBaulera.
     // BAJA CON FECHA (02/12/2026): un cliente ACTIVO conserva la baulera hasta el fin del período y
-    // después se libera sola. Una venta que nunca se pagó (link pendiente) se libera ya, como antes.
+    // después pasa a pago pendiente. Una venta que nunca se pagó (link pendiente) se libera ya, como antes.
     let ocupaHasta: string | null = null;
     if (r.storageRoomId && r.status === 'active') {
       try { ocupaHasta = await programarBaja({ ...r, id: req.params.id }); }

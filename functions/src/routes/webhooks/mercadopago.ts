@@ -11,6 +11,7 @@ import { getPaymentDetail, getSubscriptionStatus, getPreapprovalDetail, setPreap
 import { markDebtPaid, getDebt } from '../../services/debts.service';
 import { invalidateRechazadosCache } from '../admin/pricing';
 import { programarBaja } from '../../services/bajas.service';
+import { procesarResuscripcion } from '../../services/pagoPendiente.service';
 import { Reservation } from '../../models/reservation.model';
 
 export const mpWebhookRouter = Router();
@@ -216,6 +217,9 @@ async function processWebhook(body: Record<string, unknown>): Promise<void> {
       // EXACTAMENTE una, para no cruzar clientes) y se le estampa el código de baulera.
       const det = await getPreapprovalDetail(preapprovalId);
       if (det && det.planId) {
+        // RE-SUSCRIPCIÓN (02/12/2026): link mandado a quien YA ocupa una baulera. Va primero: ese
+        // plan es propio de ese link, así que no puede confundirse con una venta pendiente.
+        if (await procesarResuscripcion(preapprovalId, det)) { invalidateRechazadosCache(); return; }
         const pend = await db.collection('reservations')
           .where('paymentMode', '==', 'plan')
           .where('mpPlanId', '==', det.planId)
@@ -353,7 +357,7 @@ async function processWebhook(body: Record<string, unknown>): Promise<void> {
     } as any);
 
     // BAJA CON FECHA (02/12/2026): si el cliente estaba ACTIVO, la baulera queda ocupada hasta el
-    // fin del período y después se libera sola (bajas.service). Si algo falla, se libera ya, como antes.
+    // fin del período y después pasa a pago pendiente (bajas.service). Si algo falla, se libera ya, como antes.
     let ocupaHasta: string | null = null;
     if (reservation.status === 'active') {
       try { ocupaHasta = await programarBaja(reservation); }

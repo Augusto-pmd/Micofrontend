@@ -36,6 +36,7 @@ import { adminCancellationsRouter } from './routes/admin/cancellations';
 import { adminMaintenanceRouter } from './routes/admin/maintenance';
 import { transfersRouter } from './routes/admin/transfers';
 import { cajaRouter } from './routes/admin/caja';
+import { pagoPendienteRouter } from './routes/admin/pagoPendiente';
 
 // Middleware
 import { requireAuth } from './middleware/requireAuth';
@@ -120,6 +121,7 @@ app.use('/admin/audit', requireAuth, requireStaff, adminAuditRouter);
 app.use('/admin/cancellations', requireAuth, requireStaff, adminCancellationsRouter);
 app.use('/admin/maintenance', requireAuth, requireStaff, adminMaintenanceRouter);
 app.use('/admin/transfers', requireAuth, requireStaff, transfersRouter);
+app.use('/admin/pago-pendiente', requireAuth, requireStaff, pagoPendienteRouter);
 app.use('/admin/caja', requireAuth, requireOwner, cajaRouter); // caja y fee: SOLO dueños
 app.use('/my-account', myAccountRouter);
 app.use('/portal', portalRouter);

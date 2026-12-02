@@ -245,7 +245,7 @@ async function buildRentedUnits(): Promise<RentedUnit[]> {
     if (!email && cn) email = emailByContract.get(cn) || '';
     if (!email && dni) email = emailByDni.get(dni) || '';
     if (!email && name) email = emailByName.get(name.trim().toLowerCase()) || '';
-    units.push({ m2, name, email, dni, monthly: Number(r['price']) || 0, code: String(r['space'] || r['name'] || ''), transfer: r['paymentMethod'] === 'transferencia', baja: !!r['bajaProgramada'] });
+    units.push({ m2, name, email, dni, monthly: Number(r['price']) || 0, code: String(r['space'] || r['name'] || ''), transfer: r['paymentMethod'] === 'transferencia', baja: !!r['bajaProgramada'] || !!r['pagoPendiente'] });
   });
   return units;
 }

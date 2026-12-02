@@ -1,0 +1,271 @@
+import { FieldValue } from 'firebase-admin/firestore';
+import { db } from '../config/firebase';
+import { logAudit } from './audit.service';
+import { hoyAR } from './transfer.service';
+import { getOrCreateAlignedPlan } from './planCatalog.service';
+import { cancelPlan, cancelSubscription, getSubscriptionStatus, searchSubscriptionsCached, setPreapprovalExternalReference, invalidateSubsCache, invalidatePlansCache } from './mercadopago.service';
+import { matarPlanSeguro, venceLink, HORAS_LINK } from './vencimientoLinks.service';
+import { canon, codigoDeRef } from '../utils/bauleraCode';
+
+// OCUPADA · PAGO PENDIENTE y RE-SUSCRIPCIÓN (02/12/2026, pedido Augusto — caso A0-011).
+// Problema: una persona que sigue adentro de la baulera pero se quedó sin débito (se le cayó la
+// suscripción, pagó una vez con un link sin suscripción, o venció su baja) hacía que la baulera
+// figurara LIBRE y la web la ofreciera. Ahora:
+//  - La baulera queda OCUPADA con la marca "pago pendiente": nunca se ofrece ni se puede vender.
+//  - Desde la ficha se le manda un LINK DE SUSCRIPCIÓN (mismo tipo de link que una venta: plan de
+//    Mercado Pago propio de esa baulera, con débito el 1°). Vale 48 horas y hay uno solo vivo.
+//  - Cuando el cliente se adhiere, la marca se va sola y, si tenía una suscripción vieja (pausada),
+//    se cancela para que no le cobren dos veces.
+//  - "Liberar baulera" sigue siendo la única forma de dejarla disponible: lo decide una persona,
+//    cuando el cliente ya retiró sus cosas.
+export type Desde = 'hoy' | 'proximo_1';
+export interface Resuscripcion { planId: string; initPoint: string; monto: number; desde: Desde; creadaAt: string; creadaPor: string; vence: string; }
+export const SIN_PAGO_PENDIENTE = { pagoPendiente: null, pagoPendienteDesde: null, pagoPendienteMotivo: null } as const;
+
+export class PagoPendienteError extends Error {
+  constructor(public code: 'no_existe' | 'invalido' | 'estado' | 'ya_debita' | 'mp', message: string) { super(message); }
+}
+
+// Días gratis para que el primer débito caiga el próximo 1° (0 si hoy es 1°).
+export function diasHastaEl1(hoy: string): number {
+  const [y, m, d] = hoy.split('-').map(Number);
+  if (d === 1) return 0;
+  return Math.round((Date.UTC(y, m, 1) - Date.UTC(y, m - 1, d)) / 86400000);
+}
+
+const rooms = () => db.collection('storageRooms');
+const codigoDe = (room: Record<string, unknown>) => String(room['space'] || room['name'] || '').trim();
+
+// Marca como OCUPADA · PAGO PENDIENTE una baulera que figura libre o bloqueada pero tiene a alguien
+// adentro. No toca Mercado Pago. Si en el medio alguien la vendió o reservó, no hace nada.
+export async function marcarPagoPendiente(roomId: string, d: { nombre?: string; email?: string; telefono?: string; dni?: string }, actor: string, hoy: string = hoyAR()): Promise<{ baulera: string }> {
+  const nombre = String(d.nombre || '').trim();
+  const email = String(d.email || '').trim().toLowerCase();
+  if (nombre.length < 3) throw new PagoPendienteError('invalido', 'Falta el nombre de quien ocupa la baulera');
+  if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw new PagoPendienteError('invalido', 'El email no es válido');
+  const roomRef = rooms().doc(roomId);
+  const custId = `cust-manual-${roomId}`;
+  const now = new Date().toISOString();
+  const antes = await db.runTransaction(async (tx) => {
+    const s = await tx.get(roomRef);
+    if (!s.exists) throw new PagoPendienteError('no_existe', 'Baulera no encontrada');
+    const r = s.data() as Record<string, unknown>;
+    if (r['heldByReservationId'] || r['status'] === 'reserved') throw new PagoPendienteError('estado', 'La baulera tiene una venta en curso. Dala de baja primero desde Ventas en curso.');
+    if (r['status'] !== 'available' && r['status'] !== 'blocked') throw new PagoPendienteError('estado', 'La baulera ya figura ocupada.');
+    // Cliente propio de esta baulera (misma convención que "completar datos del inquilino").
+    // Sin merge: no deben quedar datos de un ocupante anterior.
+    tx.set(db.collection('customers').doc(custId), {
+      fullName: nombre, firstName: nombre.split(' ')[0], lastName: nombre.split(' ').slice(1).join(' '),
+      email: email || null, phone: String(d.telefono || '').trim() || null, dni: String(d.dni || '').trim() || null,
+      bauleraCodigo: r['space'] || null, storageRoomId: roomId, branchId: r['branchId'] || 'nordelta',
+      isActive: true, createdAt: now, updatedAt: now,
+    });
+    tx.update(roomRef, {
+      status: 'occupied', customerId: custId, currentTenant: nombre, contractNumber: null, reservationId: null,
+      pagoPendiente: true, pagoPendienteDesde: hoy, pagoPendienteMotivo: 'manual',
+      blockReason: null, blockedUntil: null, assignedAt: now, updatedAt: now,
+    });
+    return r;
+  });
+  const baulera = codigoDe(antes);
+  await logAudit({ actor, via: 'admin', action: 'pago_pendiente_marcado', entity: 'storageRoom', entityId: roomId, branchId: String(antes['branchId'] || '') || undefined, detail: { baulera, ocupante: nombre, estadoAnterior: antes['status'], motivoBloqueo: antes['blockReason'] || null } });
+  return { baulera };
+}
+
+// Saca la marca "pago pendiente" (el cliente regularizó por otro medio). La baulera sigue ocupada.
+export async function marcarAlDia(roomId: string, actor: string, nota = ''): Promise<{ baulera: string }> {
+  const roomRef = rooms().doc(roomId);
+  const antes = await db.runTransaction(async (tx) => {
+    const s = await tx.get(roomRef);
+    if (!s.exists) throw new PagoPendienteError('no_existe', 'Baulera no encontrada');
+    const r = s.data() as Record<string, unknown>;
+    if (!r['pagoPendiente']) throw new PagoPendienteError('estado', 'La baulera no está con pago pendiente.');
+    tx.update(roomRef, { ...SIN_PAGO_PENDIENTE, updatedAt: new Date().toISOString() });
+    return r;
+  });
+  const baulera = codigoDe(antes);
+  await logAudit({ actor, via: 'admin', action: 'pago_pendiente_resuelto', entity: 'storageRoom', entityId: roomId, detail: { baulera, desde: antes['pagoPendienteDesde'] || null, motivo: antes['pagoPendienteMotivo'] || null, nota: String(nota || '').slice(0, 200), como: 'a mano' } });
+  return { baulera };
+}
+
+// Genera el link de suscripción para quien YA ocupa la baulera. Un solo link vivo por baulera: si
+// había uno, primero se mata en Mercado Pago (si MP no lo confirma, no se genera otro).
+export async function generarLinkResuscripcion(p: { roomId: string; monto?: number; desde?: string; actor: string }, hoy: string = hoyAR()): Promise<Resuscripcion & { baulera: string }> {
+  const roomRef = rooms().doc(p.roomId);
+  const s = await roomRef.get();
+  if (!s.exists) throw new PagoPendienteError('no_existe', 'Baulera no encontrada');
+  const room = s.data() as Record<string, unknown>;
+  const code = codigoDe(room);
+  if (room['status'] !== 'occupied') throw new PagoPendienteError('estado', 'El link de suscripción es para una baulera ocupada. Si está libre, usá Vender.');
+  const monto = Math.round(Number(p.monto) > 0 ? Number(p.monto) : Number(room['price']) || 0);
+  if (!code || !(monto > 0)) throw new PagoPendienteError('invalido', 'La baulera no tiene precio cargado. Indicá el importe mensual.');
+  const desde: Desde = p.desde === 'proximo_1' ? 'proximo_1' : 'hoy';
+
+  // Si ya tiene un débito autorizado, otro link sería cobrarle dos veces.
+  let subs;
+  try { subs = await searchSubscriptionsCached(); }
+  catch { throw new PagoPendienteError('mp', 'No se pudo consultar Mercado Pago. Probá de nuevo en un minuto.'); }
+  let subDeLaVenta = '';
+  if (room['reservationId']) {
+    const rs = await db.collection('reservations').doc(String(room['reservationId'])).get();
+    const r = rs.data() as Record<string, unknown> | undefined;
+    if (r && r['status'] === 'active') subDeLaVenta = String(r['mpPreapprovalId'] || '');
+  }
+  const viva = subs.find((x) => x.status === 'authorized' && (codigoDeRef(x.externalReference) === canon(code) || (!!subDeLaVenta && x.id === subDeLaVenta)));
+  if (viva) throw new PagoPendienteError('ya_debita', 'Esta baulera ya tiene un débito autorizado en Mercado Pago: no hace falta otro link.');
+
+  const anterior = room['resuscripcion'] as Resuscripcion | undefined;
+  if (anterior?.planId) {
+    try { await matarPlanSeguro(anterior.planId); }
+    catch { throw new PagoPendienteError('mp', 'Mercado Pago no confirmó la baja del link anterior. Probá de nuevo en un minuto.'); }
+  }
+
+  const ventaId = `RS${Date.now().toString(36)}`;
+  const plan = process.env.FUNCTIONS_EMULATOR === 'true'
+    ? { planId: `emu-plan-rs-${canon(code)}-${ventaId}`, initPoint: `https://www.mercadopago.com.ar/subscriptions/emulator-plan?rs=${encodeURIComponent(code)}` }
+    : await getOrCreateAlignedPlan({ m2: Number(room['areaM2']) || 0, amount: monto, freeQty: desde === 'proximo_1' ? diasHastaEl1(hoy) : 0, freeUnit: 'days', bauleraCodigo: code, ventaId });
+  const creadaAt = new Date().toISOString();
+  const link: Resuscripcion = { planId: plan.planId, initPoint: plan.initPoint, monto, desde, creadaAt, creadaPor: p.actor, vence: venceLink(Date.parse(creadaAt)) };
+
+  // Se guarda solo si la baulera sigue ocupada (pudo liberarse mientras se hablaba con Mercado Pago).
+  const guardado = await db.runTransaction(async (tx) => {
+    const cur = (await tx.get(roomRef)).data() as Record<string, unknown> | undefined;
+    if (!cur || cur['status'] !== 'occupied') return false;
+    tx.update(roomRef, { resuscripcion: link, updatedAt: creadaAt });
+    return true;
+  });
+  if (!guardado) {
+    await matarPlanSeguro(plan.planId).catch((e) => console.error(`[resuscripcion] link ${plan.planId} quedó vivo sin baulera:`, e));
+    throw new PagoPendienteError('estado', 'La baulera dejó de estar ocupada mientras se generaba el link.');
+  }
+  invalidatePlansCache();
+  await logAudit({ actor: p.actor, via: 'admin', action: 'resuscripcion_link_generado', entity: 'storageRoom', entityId: p.roomId, detail: { baulera: code, ocupante: room['currentTenant'] || null, monto, desde, planId: plan.planId, vence: link.vence, reemplazaLink: anterior?.planId || null } });
+  return { ...link, baulera: code };
+}
+
+// WEBHOOK: llegó una suscripción hecha con un link de re-suscripción. Devuelve true si la
+// suscripción era de uno de esos links (y entonces el webhook no sigue buscando ventas).
+// Todo lo que hace se puede repetir sin daño: si Mercado Pago reenvía el aviso, no duplica nada.
+export async function procesarResuscripcion(preapprovalId: string, det: { status: string; planId: string; payerEmail?: string }): Promise<boolean> {
+  if (!det.planId) return false;
+  const snap = await rooms().where('resuscripcion.planId', '==', det.planId).limit(2).get();
+  if (snap.empty) return false;
+  if (snap.size > 1) {
+    await logAudit({ actor: 'sistema', via: 'mercadopago', action: 'RESUSCRIPCION_AMBIGUA', entity: 'subscription', entityId: preapprovalId, detail: { planId: det.planId, bauleras: snap.docs.map((d) => d.data()['space'] || d.id), accion: 'dos bauleras con el mismo link: resolver a mano' } });
+    return true;
+  }
+  // Hasta que Mercado Pago no la autoriza (tarjeta validada), la baulera sigue con pago pendiente.
+  if (det.status !== 'authorized') return true;
+
+  const roomRef = snap.docs[0].ref;
+  const room = snap.docs[0].data() as Record<string, unknown>;
+  const link = room['resuscripcion'] as Resuscripcion;
+  const code = codigoDe(room);
+  const now = new Date().toISOString();
+
+  // 1) La suscripción nueva queda rotulada con la baulera (así la reconoce Inventario).
+  const rotulada = code ? await setPreapprovalExternalReference(preapprovalId, `MiContainer Baulera ${code}`) : false;
+  invalidateSubsCache();
+
+  // 2) La venta de esa baulera (si tiene) pasa a apuntar a la suscripción nueva y vuelve a activa.
+  let resRef: FirebaseFirestore.DocumentReference | null = null;
+  if (room['reservationId']) {
+    const r = await db.collection('reservations').doc(String(room['reservationId'])).get();
+    if (r.exists && ['active', 'cancelled'].includes(String((r.data() as Record<string, unknown>)['status']))) resRef = r.ref;
+  }
+  if (!resRef) {
+    const q = await db.collection('reservations').where('storageRoomId', '==', roomRef.id).where('status', '==', 'active').limit(1).get();
+    if (!q.empty) resRef = q.docs[0].ref;
+  }
+  const subsViejas = new Set<string>();
+  if (resRef) {
+    const r = (await resRef.get()).data() as Record<string, unknown>;
+    const vieja = String(r['mpPreapprovalId'] || '');
+    if (vieja && vieja !== preapprovalId) subsViejas.add(vieja);
+    await resRef.update({
+      status: 'active', mpSubscriptionStatus: 'authorized', mpPreapprovalId: preapprovalId, mpPlanId: det.planId,
+      paymentMode: 'plan', monthly: link.monto,
+      cancelledAt: FieldValue.delete(), cancelledBy: FieldValue.delete(), bajaGestionada: FieldValue.delete(), ocupaHasta: FieldValue.delete(),
+      resuscriptaAt: now, ...(vieja && vieja !== preapprovalId ? { subAnterior: vieja } : {}),
+    });
+  }
+
+  // 3) Suscripciones viejas de la MISMA baulera: se cancelan para que no haya doble cobro.
+  const noCanceladas: string[] = [];
+  try {
+    for (const x of await searchSubscriptionsCached()) {
+      if (x.id !== preapprovalId && ['authorized', 'paused', 'pending'].includes(x.status) && !!code && codigoDeRef(x.externalReference) === canon(code)) subsViejas.add(x.id);
+    }
+  } catch (e) { console.warn('[resuscripcion] no se pudieron listar las suscripciones viejas', e); }
+  const canceladas: string[] = [];
+  for (const id of subsViejas) {
+    try {
+      const st = await getSubscriptionStatus(id);
+      if (st === 'cancelled') continue;
+      await cancelSubscription(id); canceladas.push(id);
+    } catch {
+      if ((await getSubscriptionStatus(id).catch(() => null)) === 'cancelled') canceladas.push(id); else noCanceladas.push(id);
+    }
+  }
+
+  // 4) La baulera queda al día. Solo si este link sigue siendo el suyo (reenvíos de MP no repiten).
+  const hecha = await db.runTransaction(async (tx) => {
+    const cur = (await tx.get(roomRef)).data() as Record<string, unknown> | undefined;
+    if (!cur || (cur['resuscripcion'] as Resuscripcion | undefined)?.planId !== det.planId) return false;
+    tx.update(roomRef, {
+      ...SIN_PAGO_PENDIENTE, resuscripcion: null, bajaProgramada: null, bajaReservationId: null, paymentMethod: null,
+      price: link.monto, ultimaResuscripcion: { preapprovalId, planId: det.planId, monto: link.monto, at: now }, updatedAt: now,
+    });
+    return true;
+  });
+  if (!hecha) return true;
+
+  // 5) El link ya se usó: se cierra para que nadie más pueda suscribirse con él.
+  if (!det.planId.startsWith('emu-')) await cancelPlan(det.planId).catch((e) => console.warn(`[resuscripcion] no se pudo cerrar el link ${det.planId}`, e));
+  invalidateSubsCache(); invalidatePlansCache();
+  await logAudit({ actor: det.payerEmail || 'cliente', via: 'mercadopago', action: 'resuscripcion_alta', entity: 'storageRoom', entityId: roomRef.id, branchId: String(room['branchId'] || '') || undefined, detail: { baulera: code, ocupante: room['currentTenant'] || null, monto: link.monto, desde: link.desde, subNueva: preapprovalId, rotulada, venta: resRef?.id || null, subsViejasCanceladas: canceladas, teniaPagoPendiente: !!room['pagoPendiente'] } });
+  if (noCanceladas.length) {
+    await logAudit({ actor: 'sistema', via: 'mercadopago', action: 'RESUSCRIPCION_SUB_VIEJA_VIVA', entity: 'storageRoom', entityId: roomRef.id, detail: { baulera: code, subs: noCanceladas, accion: 'el cliente se re-suscribió pero su suscripción anterior NO se pudo cancelar: cancelarla a mano en Mercado Pago para que no le cobren dos veces' } });
+  }
+  return true;
+}
+
+// Links de re-suscripción con más de 48 h: el link se mata y se borra; la baulera sigue ocupada
+// (y con pago pendiente si lo tenía). Si con ese link YA hay una suscripción autorizada, es que el
+// aviso de Mercado Pago no llegó: se procesa ahora. La llama vencerLinks (misma frecuencia).
+export async function vencerResuscripciones(ahora: number = Date.now()): Promise<string[]> {
+  const limite = new Date(ahora - HORAS_LINK * 3600_000).toISOString();
+  const snap = await rooms().where('resuscripcion.creadaAt', '<=', limite).get();
+  if (snap.empty) return [];
+  let subs;
+  try { subs = await searchSubscriptionsCached(); } catch { return []; } // sin Mercado Pago no se decide nada
+  const vencidos: string[] = [];
+  for (const d of snap.docs) {
+    const room = d.data() as Record<string, unknown>;
+    const link = room['resuscripcion'] as (Resuscripcion & { aviso?: string }) | undefined;
+    if (!link?.planId) continue;
+    const baulera = codigoDe(room) || d.id;
+    try {
+      const sub = subs.find((x) => x.planId === link.planId && (x.status === 'authorized' || x.status === 'pending'));
+      if (sub?.status === 'authorized') { await procesarResuscripcion(sub.id, { status: 'authorized', planId: link.planId, payerEmail: sub.payerEmail }); continue; }
+      if (sub) {
+        if (!link.aviso) {
+          await d.ref.update({ 'resuscripcion.aviso': new Date(ahora).toISOString() });
+          await logAudit({ actor: 'sistema', via: 'sistema', action: 'resuscripcion_48h_con_pago_en_curso', entity: 'storageRoom', entityId: d.id, detail: { baulera, motivo: 'pasaron 48 h y hay una suscripción sin autorizar hecha con este link: revisar a mano' } });
+        }
+        continue;
+      }
+      await matarPlanSeguro(link.planId);
+      const borrado = await db.runTransaction(async (tx) => {
+        const cur = (await tx.get(d.ref)).data() as Record<string, unknown> | undefined;
+        if ((cur?.['resuscripcion'] as Resuscripcion | undefined)?.planId !== link.planId) return false;
+        tx.update(d.ref, { resuscripcion: null, updatedAt: new Date(ahora).toISOString() });
+        return true;
+      });
+      if (!borrado) continue;
+      vencidos.push(baulera);
+      await logAudit({ actor: 'sistema', via: 'sistema', action: 'resuscripcion_link_vencido_48h', entity: 'storageRoom', entityId: d.id, detail: { baulera, ocupante: room['currentTenant'] || null, planId: link.planId, horas: HORAS_LINK } });
+    } catch (e) { console.error(`[links-48h] no se pudo vencer el link de re-suscripción de ${baulera}; se reintenta:`, e); }
+  }
+  return vencidos;
+}

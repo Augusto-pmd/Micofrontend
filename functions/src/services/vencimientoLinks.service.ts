@@ -17,18 +17,21 @@ import { cancelPlan, cancelSubscription, expirePreference, getSubscriptionStatus
 export const HORAS_LINK = 48;
 export const venceLink = (creadaMs: number): string => new Date(creadaMs + HORAS_LINK * 3600_000).toISOString();
 
+// Mata un link de plan y CONFIRMA que murió. Si Mercado Pago no lo confirma, tira error.
+export async function matarPlanSeguro(planId: string): Promise<void> {
+  if (!planId || planId.startsWith('emu-')) return;
+  try { await cancelPlan(planId); }
+  catch (e) {
+    invalidatePlansCache();
+    const p = (await searchPlans()).find((x) => x.id === planId);
+    if (!p || p.status !== 'cancelled') throw e; // sigue vivo (o no se pudo saber)
+  }
+}
+
 async function matarLink(r: Record<string, unknown>): Promise<string> {
   const planId = String(r['mpPlanId'] || ''); const prefId = String(r['mpPreferenceId'] || ''); const subId = String(r['mpPreapprovalId'] || '');
   const hechos: string[] = [];
-  if (planId && !planId.startsWith('emu-')) {
-    try { await cancelPlan(planId); }
-    catch (e) {
-      invalidatePlansCache();
-      const p = (await searchPlans()).find((x) => x.id === planId);
-      if (!p || p.status !== 'cancelled') throw e; // sigue vivo (o no se pudo saber): no se libera
-    }
-    hechos.push('plan');
-  }
+  if (planId && !planId.startsWith('emu-')) { await matarPlanSeguro(planId); hechos.push('plan'); } // si no murió, no se libera
   if (prefId && !prefId.startsWith('emu-')) { await expirePreference(prefId); hechos.push('pago único'); }
   if (subId && !subId.startsWith('emu-')) {
     try { await cancelSubscription(subId); }
@@ -42,6 +45,9 @@ let ultimaPasada = 0;
 export async function vencerLinks(ahora: number = Date.now(), forzar = false): Promise<string[]> {
   if (!forzar && Date.now() - ultimaPasada < 10 * 60_000) return [];
   ultimaPasada = Date.now();
+  // Links de re-suscripción (cliente que ya ocupa): mismo tope; al vencer solo cae el link.
+  // (Import diferido: pagoPendiente.service usa funciones de este archivo.)
+  await (await import('./pagoPendiente.service')).vencerResuscripciones(ahora).catch((e) => console.error('[links-48h] re-suscripciones:', e));
   const vencidos: string[] = [];
   const snap = await db.collection('reservations').where('status', '==', 'pending_payment').get();
   const candidatas = snap.docs.filter((d) => {

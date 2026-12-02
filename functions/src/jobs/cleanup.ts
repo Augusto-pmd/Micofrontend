@@ -3,7 +3,7 @@ import { db } from '../config/firebase';
 import { cancelSubscription } from '../services/mercadopago.service';
 import { logAudit } from '../services/audit.service';
 import { vencerLinks } from '../services/vencimientoLinks.service';
-import { liberarBajasVencidas } from '../services/bajas.service';
+import { vencerBajas } from '../services/bajas.service';
 
 // REGLA (Lucas 13/07): la venta de PRIMERA VEZ (checkout directo con hold de 20 min) que no se
 // paga NO debe quedar 'pending' para siempre → la solicitud pasa a CANCELADA (visible como tal)
@@ -25,7 +25,7 @@ export async function limpiarPendientesVencidos(): Promise<{ reservasCanceladas:
   const now = Date.now();
   // Reglas del 02/12/2026: links de venta con tope de 48 h y bajas con fecha.
   await vencerLinks(now, true).catch((e) => console.error('[links-48h] vencimiento falló:', e));
-  await liberarBajasVencidas(undefined, true).catch((e) => console.error('[bajas] liberación automática falló:', e));
+  await vencerBajas(undefined, true).catch((e) => console.error('[bajas] vencimiento de bajas falló:', e));
   const detalles: string[] = [];
   let reservasCanceladas = 0;
 
