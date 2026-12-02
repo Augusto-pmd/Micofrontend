@@ -24,6 +24,7 @@ adminCancellationsRouter.get('/', requireAuth, async (req, res: Response) => {
         bajaGestionada: x['bajaGestionada'] === true,
         bajaDecision: x['bajaDecision'] || null,
         cancelledAt: x['cancelledAt']?.toDate?.()?.toISOString() || null,
+        ocupaHasta: x['ocupaHasta'] || null,
       };
     });
     docs.sort((a, b) => String(b.cancelledAt || '').localeCompare(String(a.cancelledAt || '')));
