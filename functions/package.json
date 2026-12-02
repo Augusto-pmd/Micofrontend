@@ -6,6 +6,7 @@
     "serve": "npm run build && firebase emulators:start --only functions,firestore,auth",
     "test": "jest --forceExit --passWithNoTests",
     "test:watch": "jest --watchAll",
+    "test:emu": "jest -c jest.emu.config.ts --runInBand --forceExit",
     "deploy": "firebase deploy --only functions"
   },
   "engines": {
