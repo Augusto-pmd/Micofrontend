@@ -116,7 +116,7 @@ export async function holdRoomForReservation(opts: {
 // Asigna la baulera al confirmarse el pago. Si la reserva tiene un hold propio
 // (storageRoomId reservado por esta reserva), ocupa ESA; si no, toma la primera libre.
 // Atomico. Salta bauleras con precio fijo / bloqueadas en el modo auto.
-export async function assignRoomForReservation(reservation: Reservation, targetRoomId?: string): Promise<string | null> {
+export async function assignRoomForReservation(reservation: Reservation, targetRoomId?: string, source: 'mp_webhook' | 'transfer' = 'mp_webhook'): Promise<string | null> {
   const now = new Date().toISOString();
   const custId = `cust-online-${reservation.userUid}`;
   const orderId = `order-online-${reservation.id}`;
@@ -195,7 +195,7 @@ export async function assignRoomForReservation(reservation: Reservation, targetR
         storageRoomId: pick.id,
         m2,
         monthlyPrice: reservation.monthly,
-        source: 'mp_webhook',
+        source,
         userUid: reservation.userUid,
         updatedAt: now,
         ...(custSnap.exists ? {} : { createdAt: now }), // solo en el ALTA: no pisar la antigüedad
@@ -215,7 +215,7 @@ export async function assignRoomForReservation(reservation: Reservation, targetR
         monthlyPrice: reservation.monthly,
         totalAmount: String(reservation.monthly),
         status: 'CONFIRMED',
-        source: 'mp_webhook',
+        source,
         reservationId: reservation.id,
         mpPreapprovalId: reservation.mpPreapprovalId || null,
         updatedAt: now,

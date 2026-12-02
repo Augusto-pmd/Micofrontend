@@ -11,6 +11,7 @@ import { resolveSaleUid, customerNormFields } from '../../services/customerMatch
 import { createDebt, DebtTipo, getPendingDebtByBaulera, getDebt, anularDebt } from '../../services/debts.service';
 import { invalidateRechazadosCache } from './pricing';
 import { getPricingByM2, recurringFor } from '../../services/pricing.service';
+import { registerTransfer, voidTransfer, validarTransferencia, mesesDesde, esMes, TransferError } from '../../services/transfer.service';
 import { generateReservationId } from '../../utils/generateId';
 import { logAudit } from '../../services/audit.service';
 import { canon, codeOf, codigoDeRef } from '../../utils/bauleraCode'; // criterio ÚNICO de igualdad de código (unificación 30/07)
@@ -337,6 +338,122 @@ adminReservationsRouter.post('/sell-onetime', requireAuth, async (req, res: Resp
   }
 });
 
+// POST /admin/reservations/sell-transfer — VENTA POR TRANSFERENCIA: la plata ya entró al banco (lo
+// verifica una persona), no se crea nada en Mercado Pago. Todo o nada: si la baulera no se puede
+// asignar, se anula la transferencia, se suelta la baulera y la reserva queda cancelada.
+// `opId` (lo manda la pantalla) evita que un doble clic registre dos ventas.
+adminReservationsRouter.post('/sell-transfer', requireAuth, async (req, res: Response) => {
+  const b = (req.body || {}) as Record<string, unknown>;
+  const actor = String((req as unknown as { email?: string }).email || 'admin');
+  try {
+    const sucursalId = String(b['sucursalId'] || 'nordelta');
+    const m2 = Number(b['m2']);
+    const name = String(b['name'] || '').trim();
+    const email = String(b['email'] || '').trim().toLowerCase();
+    const phone = String(b['phone'] || '').trim();
+    const dni = String(b['dni'] || '').trim();
+    const opId = String(b['opId'] || '').replace(/[^A-Za-z0-9-]/g, '').slice(0, 60);
+    const months = Math.round(Number(b['durationMonths']) || 1);
+    const primerMes = String(b['firstPeriod'] || '');
+    const amount = Number(b['amount']);
+    const paidOn = String(b['paidOn'] || '');
+    if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) { res.status(400).json({ error: 'El email del cliente no es válido' }); return; }
+    if (!(m2 > 0)) { res.status(400).json({ error: 'Falta la medida (m2)' }); return; }
+    if (!esMes(primerMes) || !(months >= 1 && months <= 24)) { res.status(400).json({ error: 'Elegí qué meses cubre (entre 1 y 24)' }); return; }
+    const periods = mesesDesde(primerMes, months);
+    validarTransferencia({ amount, paidOn, periods });
+
+    const byM2 = await getPricingByM2(sucursalId);
+    let monthly = Number(b['priceOverride']) > 0 ? Number(b['priceOverride']) : (recurringFor(byM2, m2, months) ?? 0);
+    if (!(monthly > 0)) { res.status(400).json({ error: `No hay precio cargado para ${m2}m². Cargalo en Tarifas o poné un precio manual.` }); return; }
+    const disc = Number(b['discountPct']) || 0;
+    if (disc > 0) monthly = Math.round(monthly * (1 - disc / 100));
+    const esperado = monthly * months;
+    if (Math.abs(esperado - amount) > 1 && b['confirmar'] !== true) {
+      res.status(409).json({ code: 'confirmar', avisos: [`El importe es $${amount.toLocaleString('es-AR')} y lo esperado es $${esperado.toLocaleString('es-AR')} (${months} ${months === 1 ? 'mes' : 'meses'}).`], error: 'Confirmá el importe' });
+      return;
+    }
+
+    if (opId) {
+      try { await db.collection('saleOps').doc(opId).create({ at: new Date().toISOString(), actor }); }
+      catch { res.status(409).json({ code: 'repetida', error: 'Esta venta ya se registró. Revisala en Ventas en curso.' }); return; }
+    }
+    const soltarOp = async () => { if (opId) await db.collection('saleOps').doc(opId).delete().catch(() => {}); };
+
+    const id = generateReservationId();
+    const uid = await resolveSaleUid({ dni, email, phone });
+    const hold = await holdRoomForReservation({ reservationId: id, branchId: sucursalId, m2, targetRoomId: b['storageRoomId'] ? String(b['storageRoomId']) : undefined, indefinido: true });
+    if (!hold.ok || !hold.roomId) {
+      await soltarOp();
+      res.status(409).json({ code: hold.reason, error: hold.reason === 'sin_stock' ? `Sin stock de ${m2}m2. Ofrecé otra medida.` : 'No se pudo reservar la baulera' });
+      return;
+    }
+    // Si se pidió una baulera puntual y ya no está libre, el hold toma otra: en una venta cobrada no
+    // se cambia de baulera sin avisar.
+    const pedida = b['storageRoomId'] ? String(b['storageRoomId']) : '';
+    const roomId = hold.roomId;
+    // Solo suelta la baulera si sigue en el hold de ESTA venta (nunca una ya ocupada).
+    const soltarHold = () => db.runTransaction(async (tx) => {
+      const ref = db.collection('storageRooms').doc(roomId);
+      const r = (await tx.get(ref)).data() as Record<string, unknown> | undefined;
+      if (r?.status !== 'reserved' || r?.heldByReservationId !== id) return;
+      tx.update(ref, { status: 'available', heldUntil: null, heldByReservationId: null, holdIndefinido: null, paymentMethod: null, updatedAt: new Date().toISOString() });
+    });
+    if (pedida && pedida !== roomId) {
+      await soltarHold(); await soltarOp();
+      res.status(409).json({ code: 'ocupada', error: 'Esa baulera ya no está libre. Elegí otra.' });
+      return;
+    }
+
+    let transferId = '';
+    try {
+      await createReservation({
+        id, userUid: uid, sucursalId, category: 'Baulera', m2,
+        monthly, firstMonth: amount, startDate: paidOn, duration: months,
+        addons: [], promosApplied: [],
+        status: 'pending_payment', mpSubscriptionStatus: 'pending',
+        faceEnrollStatus: 'not_started', faceEnrollAttempts: 0,
+        customerName: name || undefined, customerEmail: email, customerPhone: phone || undefined, customerDni: dni || undefined,
+        ...customerNormFields({ email, dni, phone }),
+        storageRoomId: roomId, bauleraCodigo: hold.bauleraCodigo || undefined,
+        paymentMode: 'transfer', paidMonths: months, discountPct: disc, source: 'manual_admin',
+      } as any);
+      const t = await registerTransfer({ roomId, amount, paidOn, periods, receipt: b['receipt'] ? String(b['receipt']) : null, actor, markRoom: true, reservationId: id, customerName: name || email, userUid: uid });
+      transferId = t.id;
+      const reservation = await getReservation(id);
+      const asignada = reservation ? await assignRoomForReservation(reservation, roomId, 'transfer') : null;
+      if (!asignada) throw new Error('no se pudo asignar la baulera');
+    } catch (e) {
+      console.error('[sell-transfer] se deshace la venta:', e);
+      if (transferId) await voidTransfer(transferId, 'sistema', 'venta no completada').catch((x) => console.error('[sell-transfer] anular', x));
+      await soltarHold().catch((x) => console.error('[sell-transfer] hold', x));
+      await db.collection('reservations').doc(id).set({ status: 'cancelled', mpSubscriptionStatus: 'cancelled', cancelledAt: admin.firestore.Timestamp.now(), cancelledBy: 'sistema (venta no completada)', bajaGestionada: true }, { merge: true }).catch(() => {});
+      await soltarOp();
+      throw e;
+    }
+    // Desde acá la venta es válida: la baulera está ocupada y el pago registrado.
+    try { await updateReservation(id, { status: 'active' }); }
+    catch (e) {
+      console.error('[sell-transfer] venta registrada pero no se pudo activar la reserva', id, e);
+      await logAudit({ actor: 'sistema', action: 'VENTA_TRANSFERENCIA_SIN_ACTIVAR', entity: 'reservation', entityId: id, branchId: sucursalId, detail: { baulera: hold.bauleraCodigo || null, transferId } });
+      res.status(500).json({ error: `La venta de ${hold.bauleraCodigo || 'la baulera'} y el pago quedaron registrados, pero la reserva figura pendiente. No la cargues de nuevo.` });
+      return;
+    }
+    await logAudit({
+      actor, action: 'venta_transferencia', entity: 'reservation', entityId: id, branchId: sucursalId,
+      detail: { cliente: name, email, baulera: hold.bauleraCodigo || null, m2, meses: periods, mensual: monthly, importe: amount, fecha: paidOn, transferId },
+    });
+    if (process.env.FUNCTIONS_EMULATOR !== 'true') {
+      try { await sendActivationEmail(email, name); } catch (e) { console.warn('[sell-transfer] activation email fail', e); }
+    }
+    res.status(201).json({ reservationId: id, bauleraCodigo: hold.bauleraCodigo, monthly, duration: months, total: amount, paymentMode: 'transfer' });
+  } catch (err) {
+    if (err instanceof TransferError) { res.status(err.code === 'invalido' ? 400 : 409).json({ code: err.code, error: err.message }); return; }
+    console.error('POST /admin/reservations/sell-transfer error:', err);
+    res.status(500).json({ error: 'No se pudo registrar la venta. No quedó nada cargado.' });
+  }
+});
+
 // POST /admin/reservations/sell-plan — VENTA CON MES GRATIS: usa un PLAN de MP (free_trial)
 // y devuelve el LINK DEL PLAN (el cliente carga la tarjeta en MP; $0 hoy, 1er débito al mes).
 // El plan se crea 1 vez por medida y se reusa. Cuando el cliente se suscribe, el webhook casa
@@ -500,7 +617,7 @@ adminReservationsRouter.post('/:id/assign-room', requireAuth, async (req, res: R
     // cosas adentro → Vender la ofrecía como stock = doble venta posible.
     const oldRoomId = reservation.storageRoomId || null;
     const targetRoomId = (req.body?.storageRoomId as string) || undefined;
-    const roomId = await assignRoomForReservation(reservation, targetRoomId);
+    const roomId = await assignRoomForReservation(reservation, targetRoomId, reservation.paymentMode === 'transfer' ? 'transfer' : 'mp_webhook');
     if (!roomId) {
       // Nada cambió: la baulera vieja sigue ocupada por el cliente. Estado consistente.
       res.status(409).json({ error: `Sin baulera libre de ${reservation.m2}m2` });
@@ -511,9 +628,11 @@ adminReservationsRouter.post('/:id/assign-room', requireAuth, async (req, res: R
     if (oldRoomId && oldRoomId !== roomId) {
       await db.collection('storageRooms').doc(oldRoomId).set({
         status: 'available', customerId: null, currentTenant: null, contractNumber: null,
-        reservationId: null, updatedAt: new Date().toISOString(),
+        reservationId: null, paymentMethod: null, updatedAt: new Date().toISOString(),
       }, { merge: true });
     }
+    // Venta por transferencia: la marca se muda con el cliente a la baulera nueva.
+    if (reservation.paymentMode === 'transfer') await db.collection('storageRooms').doc(roomId).set({ paymentMethod: 'transferencia' }, { merge: true });
     // RE-GRABAR EL CÓDIGO EN MP automáticamente (decisión Lucas 16/07): la reserva ya tiene la
     // etiqueta nueva; si tiene suscripción viva, actualizamos su external_reference en MP para que
     // los cobros/rechazos futuros apunten a la baulera CORRECTA. Sin esto la sub quedaba grabada
@@ -781,7 +900,7 @@ async function desanexarInquilinoDeBaulera(
   // Datos del inquilino que viven en la baulera: se borran junto con la ocupación.
   await roomRef.set({
     status: 'available', customerId: null, currentTenant: null, contractNumber: null,
-    tenantEmail: null, tenantDni: null,
+    tenantEmail: null, tenantDni: null, paymentMethod: null,
     reservationId: null, heldUntil: null, heldByReservationId: null, holdIndefinido: null,
     updatedAt: new Date().toISOString(),
   }, { merge: true });

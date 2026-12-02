@@ -34,10 +34,13 @@ import { portalRouter } from './routes/portal';
 import { adminAuditRouter } from './routes/admin/audit';
 import { adminCancellationsRouter } from './routes/admin/cancellations';
 import { adminMaintenanceRouter } from './routes/admin/maintenance';
+import { transfersRouter } from './routes/admin/transfers';
+import { cajaRouter } from './routes/admin/caja';
 
 // Middleware
 import { requireAuth } from './middleware/requireAuth';
 import { requireStaff } from './middleware/requireStaff';
+import { requireOwner } from './middleware/requireOwner';
 
 const app = express();
 
@@ -116,6 +119,8 @@ app.use('/admin/reservations', requireAuth, requireStaff, adminReservationsRoute
 app.use('/admin/audit', requireAuth, requireStaff, adminAuditRouter);
 app.use('/admin/cancellations', requireAuth, requireStaff, adminCancellationsRouter);
 app.use('/admin/maintenance', requireAuth, requireStaff, adminMaintenanceRouter);
+app.use('/admin/transfers', requireAuth, requireStaff, transfersRouter);
+app.use('/admin/caja', requireAuth, requireOwner, cajaRouter); // caja y fee: SOLO dueños
 app.use('/my-account', myAccountRouter);
 app.use('/portal', portalRouter);
 

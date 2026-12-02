@@ -374,6 +374,7 @@ async function processWebhook(body: Record<string, unknown>): Promise<void> {
         heldUntil: null,
         heldByReservationId: null,
         holdIndefinido: null,
+        paymentMethod: null,
         updatedAt: new Date().toISOString(),
       }, { merge: true });
     }

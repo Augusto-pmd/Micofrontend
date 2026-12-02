@@ -6,6 +6,7 @@ import { getPricingByM2, recurringFor } from '../../services/pricing.service';
 import { FieldValue } from 'firebase-admin/firestore';
 import { updateSubscriptionAmount, updatePlanAmount, searchSubscriptions, searchSubscriptionsCached, invalidateSubsCache, getLastChargedMap, getLastChargeAttempt, findApprovedPaymentForPeriod, searchPlans, invalidatePlansCache, cancelSubscription, cancelPlan, MpSubscription } from '../../services/mercadopago.service';
 import { debtsByBaulera } from '../../services/debts.service';
+import { transferPeriodsByBaulera } from '../../services/transfer.service';
 import { planKey } from '../../services/planCatalog.service';
 import { logAudit } from '../../services/audit.service';
 import { canon, codeOf } from '../../utils/bauleraCode'; // criterio ÚNICO de igualdad de código (unificación 30/07)
@@ -112,7 +113,10 @@ pricingRouter.put('/branch/:branchId', verifyToken, async (req: Request, res: Re
 // ============================================================================
 
 interface ResLite { reservationId: string; m2: number; customerName: string; customerEmail: string; monthly: number; }
-interface RentedUnit { m2: number; name: string; email: string; dni: string; monthly: number; code: string; }
+interface RentedUnit { m2: number; name: string; email: string; dni: string; monthly: number; code: string; transfer?: boolean }
+// Baulera que paga por TRANSFERENCIA: nunca se asocia a una suscripción solo por coincidir el email
+// (caso: el mismo cliente tiene una baulera por Mercado Pago y otra por transferencia). Por código sí.
+const emailParaMp = (u: { email?: string; transfer?: boolean }): string => (u.transfer ? '' : (u.email || '').trim().toLowerCase());
 interface Target {
   id: string;              // preapprovalId (unico)
   cliente: string;
@@ -236,7 +240,7 @@ async function buildRentedUnits(): Promise<RentedUnit[]> {
     if (!email && cn) email = emailByContract.get(cn) || '';
     if (!email && dni) email = emailByDni.get(dni) || '';
     if (!email && name) email = emailByName.get(name.trim().toLowerCase()) || '';
-    units.push({ m2, name, email, dni, monthly: Number(r['price']) || 0, code: String(r['space'] || r['name'] || '') });
+    units.push({ m2, name, email, dni, monthly: Number(r['price']) || 0, code: String(r['space'] || r['name'] || ''), transfer: r['paymentMethod'] === 'transferencia' });
   });
   return units;
 }
@@ -295,8 +299,8 @@ function computeMeasure(
       continue;
     }
     // b) fallback por email
-    const e = (u.email || '').trim().toLowerCase();
-    if (!e) { noMatch.push({ name: u.name || u.code, email: '', dni: u.dni, monthly: u.monthly, motivo: `sin suscripcion MP para baulera ${u.code || '?'} y cliente sin email` }); continue; }
+    const e = emailParaMp(u);
+    if (!e) { noMatch.push({ name: u.name || u.code, email: '', dni: u.dni, monthly: u.monthly, motivo: u.transfer ? 'paga por transferencia' : `sin suscripcion MP para baulera ${u.code || '?'} y cliente sin email` }); continue; }
     const cands = (byEmail.get(e) || []).filter((s) => !usedSub.has(s.id));
     if (!cands.length) { noMatch.push({ name: u.name || u.code, email: e, dni: u.dni, monthly: u.monthly, motivo: `sin suscripcion MP (baulera ${u.code || '?'})` }); continue; }
     const pick = (u.monthly > 0 && cands.find((s) => s.amount === u.monthly)) || cands[0];
@@ -605,7 +609,7 @@ pricingRouter.get('/planes/:branchId', verifyToken, requireStaff, async (req: Re
     for (const u2 of units) {
       const c = canon(u2.code);
       let hit = c ? (byCode2.get(c) || []).find((s) => !usadas.has(s.id)) : undefined;
-      if (!hit) { const e = (u2.email || '').trim().toLowerCase(); if (e) hit = (byEmail2.get(e) || []).find((s) => !usadas.has(s.id)); }
+      if (!hit) { const e = emailParaMp(u2); if (e) hit = (byEmail2.get(e) || []).find((s) => !usadas.has(s.id)); }
       if (hit) usadas.add(hit.id);
     }
     const sueltas = allSubs
@@ -751,7 +755,7 @@ pricingRouter.get('/roster/:branchId', verifyToken, requireStaff, async (_req: R
     for (const u of units) {
       const c = canon(u.code);
       let sub = c ? (byCode.get(c) || []).find((s) => !used.has(s.id)) : undefined;
-      if (!sub) { const e = (u.email || '').trim().toLowerCase(); if (e) sub = (byEmail.get(e) || []).find((s) => !used.has(s.id)); }
+      if (!sub) { const e = emailParaMp(u); if (e) sub = (byEmail.get(e) || []).find((s) => !used.has(s.id)); }
       if (sub) used.add(sub.id);
       ocupadas.push({
         baulera: u.code, m2: u.m2, cliente: u.name, email: u.email, dni: u.dni,
@@ -851,7 +855,7 @@ pricingRouter.get('/metricas/:branchId', verifyToken, requireStaff, async (req: 
     for (const u of units) {
       const c = canon(u.code);
       let sub = c ? (byCode.get(c) || []).find((s) => !used.has(s.id)) : undefined;
-      if (!sub) { const e = (u.email || '').trim().toLowerCase(); if (e) sub = (byEmail.get(e) || []).find((s) => !used.has(s.id)); }
+      if (!sub) { const e = emailParaMp(u); if (e) sub = (byEmail.get(e) || []).find((s) => !used.has(s.id)); }
       if (sub) { used.add(sub.id); continue; }
       efectivo += u.monthly; nEfectivo++;
     }
@@ -899,10 +903,10 @@ export function invalidateRechazadosCache(): void { _rechazadosCache = null; }
 // FRESCAS en cada request. Así, apenas se paga un pago único la baulera deja de titilar, y
 // apenas se manda un link la baulera pasa a violeta — sin esperar los 10 min de cache.
 async function responderRechazadosConDeudas(res: Response, rechazadosRaw: Array<Record<string, unknown>>, revisadas: number, sinDato: number, cacheado: boolean): Promise<void> {
-  const deudas = await debtsByBaulera();
+  const [deudas, transferidos] = await Promise.all([debtsByBaulera(), transferPeriodsByBaulera()]);
   const keyOf = (b: unknown) => String(b || '').trim().toUpperCase();
   const rechazados = rechazadosRaw
-    .filter((r) => { const de = deudas.get(keyOf(r['baulera'])); const per = String(r['fechaRechazo'] || '').slice(0, 7); return !(de && per && de.pagadas.has(per)); })
+    .filter((r) => { const de = deudas.get(keyOf(r['baulera'])); const per = String(r['fechaRechazo'] || '').slice(0, 7); return !(per && (de?.pagadas.has(per) || transferidos.get(canon(String(r['baulera'] || '')))?.has(per))); })
     .map((r) => ({ ...r, periodo: String(r['fechaRechazo'] || '').slice(0, 7), deudaLinkEnviado: !!deudas.get(keyOf(r['baulera']))?.pendiente }));
   const deudasPendientes: Array<Record<string, unknown>> = [];
   const deudasPagadas: Array<Record<string, unknown>> = [];
@@ -969,7 +973,7 @@ pricingRouter.get('/cobros-rechazados/:branchId', verifyToken, requireStaff, asy
     for (const u of units) {
       const c = canon(u.code);
       let sub = c ? (byCode.get(c) || []).find((s) => !used.has(s.id)) : undefined;
-      if (!sub) { const e = (u.email || '').trim().toLowerCase(); if (e) sub = (byEmail.get(e) || []).find((s) => !used.has(s.id)); }
+      if (!sub) { const e = emailParaMp(u); if (e) sub = (byEmail.get(e) || []).find((s) => !used.has(s.id)); }
       if (sub) { used.add(sub.id); matched.push({ u, sub }); }
     }
     // Ultimo intento de cobro SOLO de las matcheadas, en grupos chicos (mismo patron que

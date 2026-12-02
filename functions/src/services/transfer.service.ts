@@ -141,11 +141,17 @@ async function all(): Promise<Transfer[]> {
   return snap.docs.map((d) => d.data() as Transfer);
 }
 
+// Las de la baulera y las de su ocupante actual (si lo reasignaron desde otra baulera).
 export async function listRoomTransfers(roomId: string): Promise<Transfer[]> {
-  const snap = await payments().where('roomId', '==', roomId).get();
-  return snap.docs.map((d) => d.data() as Transfer)
-    .filter((t) => t.type === 'transfer')
-    .sort((a, b) => b.paidOn.localeCompare(a.paidOn));
+  const room = await db.collection('storageRooms').doc(roomId).get();
+  const resId = String((room.data() as Record<string, unknown> | undefined)?.['reservationId'] || '');
+  const [porRoom, porRes] = await Promise.all([
+    payments().where('roomId', '==', roomId).get(),
+    resId ? payments().where('reservationId', '==', resId).get() : null,
+  ]);
+  const m = new Map<string, Transfer>();
+  [...porRoom.docs, ...(porRes?.docs || [])].forEach((d) => { const t = d.data() as Transfer; if (t.type === 'transfer') m.set(t.id, t); });
+  return [...m.values()].sort((x, y) => y.paidOn.localeCompare(x.paidOn));
 }
 
 // Transferencias que ENTRARON en el mes (por fecha de la plata, no por el mes que cubren).
@@ -154,15 +160,19 @@ export async function transfersOfMonth(month: string): Promise<Transfer[]> {
 }
 
 // Meses ya pagados por transferencia, por código de baulera. Solo cuenta la ocupación ACTUAL: lo
-// que pagó el inquilino anterior no apaga la deuda del nuevo.
+// que pagó el inquilino anterior no apaga la deuda del nuevo, y si a un cliente lo reasignan de
+// baulera sus meses pagados lo siguen.
 export async function transferPeriodsByBaulera(): Promise<Map<string, Set<string>>> {
   const [ts, rooms] = await Promise.all([all(), db.collection('storageRooms').where('status', '==', 'occupied').get()]);
-  const occ = new Map<string, string>();
-  rooms.forEach((d) => { occ.set(d.id, String((d.data() as Record<string, unknown>)['reservationId'] || d.id)); });
+  const codigoDe = new Map<string, string>();
+  rooms.forEach((d) => {
+    const r = d.data() as Record<string, unknown>;
+    codigoDe.set(String(r['reservationId'] || d.id), canon(String(r['space'] || r['name'] || d.id)));
+  });
   const m = new Map<string, Set<string>>();
   for (const t of ts) {
-    if (t.status !== 'approved' || occ.get(t.roomId) !== t.occupancy) continue;
-    const k = canon(t.bauleraCodigo);
+    const k = codigoDe.get(t.occupancy);
+    if (t.status !== 'approved' || !k) continue;
     const set = m.get(k) || new Set<string>();
     t.periods.forEach((p) => set.add(p));
     m.set(k, set);
