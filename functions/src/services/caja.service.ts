@@ -95,8 +95,8 @@ export function armarCaja(i: CajaInput): Caja {
   const feeIva = r2(fee * IVA);
   return {
     month: i.month,
-    // Confirmado = está el facturado real Y no queda ningún gasto estimado.
-    estado: facturadoNeto !== null && faltantes.length === 0 ? 'confirmado' : 'estimado',
+    // Confirmado = el mes terminó, está el facturado real Y no queda ningún gasto estimado.
+    estado: i.month < hoyAR().slice(0, 7) && facturadoNeto !== null && faltantes.length === 0 ? 'confirmado' : 'estimado',
     mercadoPago: r2(i.mp.cobros), transferencias: r2(i.transfers), devoluciones: r2(i.mp.devoluciones),
     cobradoTotal, cobradoSinIva, facturadoNeto,
     diferencia: facturadoNeto === null ? null : r2(facturadoNeto - cobradoSinIva),

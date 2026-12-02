@@ -29,6 +29,11 @@ describe('fee', () => {
     expect(c.fee).toBe(280);
     expect(c.estado).toBe('estimado');
   });
+  it('el mes en curso nunca queda confirmado', () => {
+    const hoy = new Date(Date.now() - 3 * 3600_000).toISOString().slice(0, 7);
+    const c = armarCaja({ month: hoy, mp: { cobros: 0, devoluciones: 0 }, transfers: 0, expenses: [], close: { month: hoy, invoicedNet: 100, by: 't', at: '' } });
+    expect(c.estado).toBe('estimado');
+  });
   it('con pérdida el fee es cero', () => {
     const c = armarCaja({ month: '2026-12', mp: { cobros: 121, devoluciones: 0 }, transfers: 0, expenses: [g('x', '2026-12', 500)], close: null });
     expect(c.resultado).toBe(-400);
