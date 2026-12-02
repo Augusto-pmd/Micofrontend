@@ -1,6 +1,7 @@
 import { Router, Request, Response } from 'express';
 import { db } from '../config/firebase';
 import { FieldPath, FieldValue } from 'firebase-admin/firestore';
+import { recordTariffSnapshot } from '../services/deudaCompleta.service';
 
 // Importación / sincronización del inventario desde la planilla (Google Sheet).
 // Recibe { bauleras:[...], clientes:[...] } y hace upsert en Firestore.
@@ -127,6 +128,7 @@ syncRouter.post('/import', async (req: Request, res: Response) => {
         new FieldPath('byM2', '5.1'), FieldValue.delete(),
         new FieldPath('byM2', '8.1'), FieldValue.delete(),
       ).catch(() => {});
+      await recordTariffSnapshot(branchId);
     }
 
     // 2.7 Candado anti-duplicacion: borra cualquier resto de esquema viejo

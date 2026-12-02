@@ -5,13 +5,15 @@ import * as admin from 'firebase-admin';
 import * as crypto from 'crypto';
 import { assignRoomForReservation, holdRoomForReservation } from '../../services/assignment.service';
 import { getReservation, createReservation, updateReservation, getReservationByMpPreapprovalId, getReservationByBauleraCodigo } from '../../models/reservation.model';
-import { createSubscription, createCheckoutPreference, createDebtPreference, cancelSubscription, cancelPlan, expirePreference, getSubscriptionStatus, invalidateSubsCache, searchSubscriptionsCached, searchPlans, invalidatePlansCache, getPreapprovalDetail, setPreapprovalExternalReference, updateSubscriptionAmount, findApprovedPaymentForPeriod } from '../../services/mercadopago.service';
+import { createSubscription, createCheckoutPreference, createDebtPreference, cancelSubscription, cancelPlan, expirePreference, getSubscriptionStatus, invalidateSubsCache, searchSubscriptionsCached, searchPlans, invalidatePlansCache, getPreapprovalDetail, setPreapprovalExternalReference, updateSubscriptionAmount, findApprovedPaymentForPeriod, getChargeHistory } from '../../services/mercadopago.service';
 import { getOrCreateAlignedPlan } from '../../services/planCatalog.service';
 import { resolveSaleUid, customerNormFields } from '../../services/customerMatch.service';
-import { createDebt, DebtTipo, getPendingDebtByBaulera, getDebt, anularDebt } from '../../services/debts.service';
+import { createDebt, DebtTipo, getPendingDebtByBaulera, getDebt, anularDebt, debtsByBaulera } from '../../services/debts.service';
 import { invalidateRechazadosCache } from './pricing';
 import { getPricingByM2, recurringFor } from '../../services/pricing.service';
-import { registerTransfer, voidTransfer, validarTransferencia, mesesDesde, esMes, TransferError } from '../../services/transfer.service';
+import { registerTransfer, voidTransfer, validarTransferencia, mesesDesde, esMes, hoyAR, transferPeriodsByBaulera, TransferError } from '../../services/transfer.service';
+import { desanexarInquilinoDeBaulera, programarBaja } from '../../services/bajas.service';
+import { calcularDeuda, loadTablas } from '../../services/deudaCompleta.service';
 import { generateReservationId } from '../../utils/generateId';
 import { logAudit } from '../../services/audit.service';
 import { canon, codeOf, codigoDeRef } from '../../utils/bauleraCode'; // criterio ÚNICO de igualdad de código (unificación 30/07)
@@ -833,7 +835,14 @@ adminReservationsRouter.post('/:id/cancel', requireAuth, async (req, res: Respon
     // 3) Liberar la baulera — y DESANEXAR al inquilino por todas las vías (auditoría integridad
     // 16/07 + fix 05/08): si queda un puntero vivo, el fallback de la ficha trae los datos del
     // inquilino anterior. Ver desanexarInquilinoDeBaulera.
-    if (r.storageRoomId) {
+    // BAJA CON FECHA (02/12/2026): un cliente ACTIVO conserva la baulera hasta el fin del período y
+    // después se libera sola. Una venta que nunca se pagó (link pendiente) se libera ya, como antes.
+    let ocupaHasta: string | null = null;
+    if (r.storageRoomId && r.status === 'active') {
+      try { ocupaHasta = await programarBaja({ ...r, id: req.params.id }); }
+      catch (e) { console.warn('[cancel] no se pudo programar la baja (libero ahora)', e); }
+    }
+    if (r.storageRoomId && !ocupaHasta) {
       const roomRef = db.collection('storageRooms').doc(String(r.storageRoomId));
       try {
         const rs = await roomRef.get();
@@ -847,7 +856,7 @@ adminReservationsRouter.post('/:id/cancel', requireAuth, async (req, res: Respon
       role: 'admin',
       action: 'baja_suscripcion',
       entity: 'reservation', entityId: req.params.id, branchId: r.sucursalId,
-      detail: { cliente: r.customerName || '', baulera: r.bauleraCodigo || r.storageRoomId || null, dadaDeBajaPor: 'admin', teniaSubMP: !!r.mpPreapprovalId, paymentMode: r.paymentMode || 'subscription', linkMuerto },
+      detail: { cliente: r.customerName || '', baulera: r.bauleraCodigo || r.storageRoomId || null, dadaDeBajaPor: 'admin', teniaSubMP: !!r.mpPreapprovalId, paymentMode: r.paymentMode || 'subscription', linkMuerto, ocupaHasta },
     });
 
     // Invalidar cachés (auditoría ventas 16/07 — C2): sin esto, la sub recién cancelada seguía
@@ -856,7 +865,7 @@ adminReservationsRouter.post('/:id/cancel', requireAuth, async (req, res: Respon
     invalidateSubsCache();
     invalidateRechazadosCache();
 
-    res.json({ message: 'Dada de baja', mpCancelled: !!r.mpPreapprovalId, roomFreed: !!r.storageRoomId });
+    res.json({ message: 'Dada de baja', mpCancelled: !!r.mpPreapprovalId, roomFreed: !!r.storageRoomId && !ocupaHasta, ocupaHasta });
   } catch (err) {
     console.error('POST /admin/reservations/:id/cancel error:', err);
     res.status(500).json({ error: 'No se pudo dar de baja' });
@@ -874,38 +883,7 @@ adminReservationsRouter.post('/:id/cancel', requireAuth, async (req, res: Respon
 //      y no los borraba nadie → el mailing (leads.ts:31) le seguía escribiendo al inquilino viejo.
 // Ahora se limpian los customers por las TRES vías (customerId, bauleraCodigo, storageRoomId) y se
 // borran los datos de inquilino de la propia baulera.
-async function desanexarInquilinoDeBaulera(
-  roomRef: FirebaseFirestore.DocumentReference, room: Record<string, unknown>,
-): Promise<number> {
-  const code = String(room['space'] || room['name'] || '').trim();
-  const custIds = new Set<string>();
-  const custId = String(room['customerId'] || '').trim();
-  if (custId) custIds.add(custId);
-  try {
-    const [porCodigo, porRoom] = await Promise.all([
-      code ? db.collection('customers').where('bauleraCodigo', '==', code).limit(20).get() : null,
-      db.collection('customers').where('storageRoomId', '==', roomRef.id).limit(20).get(),
-    ]);
-    porCodigo?.forEach((d) => custIds.add(d.id));
-    porRoom.forEach((d) => custIds.add(d.id));
-  } catch (e) { console.warn('[desanexar] no se pudieron buscar customers de la baulera', e); }
-
-  for (const id of custIds) {
-    try {
-      await db.collection('customers').doc(id).set(
-        { bauleraCodigo: null, storageRoomId: null, updatedAt: new Date().toISOString() }, { merge: true });
-    } catch (e) { console.warn(`[desanexar] no se pudo desanexar el customer ${id}`, e); }
-  }
-
-  // Datos del inquilino que viven en la baulera: se borran junto con la ocupación.
-  await roomRef.set({
-    status: 'available', customerId: null, currentTenant: null, contractNumber: null,
-    tenantEmail: null, tenantDni: null, paymentMethod: null,
-    reservationId: null, heldUntil: null, heldByReservationId: null, holdIndefinido: null,
-    updatedAt: new Date().toISOString(),
-  }, { merge: true });
-  return custIds.size;
-}
+// (La función vive ahora en services/bajas.service.ts: la usan también la baja con fecha y el webhook.)
 
 // POST /admin/reservations/liberar-baulera — LIBERAR una baulera OCUPADA desde Inventario, incluso
 // las LEGACY (vendidas antes de la web, sin reserva → no aparecen en Ventas). Body: { roomId }.
@@ -1038,6 +1016,64 @@ adminReservationsRouter.post('/liberar-baulera', requireAuth, async (req, res: R
   }
 });
 
+// GET /admin/reservations/deuda-completa/:roomId — DEUDA COMPLETA de una baulera ocupada: todos los
+// meses sin pagar, cada uno al precio de ese mes (criterio de Augusto, 02/12/2026). SOLO LEE: no
+// genera links ni toca nada. El cálculo y sus reglas están en services/deudaCompleta.service.ts.
+adminReservationsRouter.get('/deuda-completa/:roomId', requireAuth, async (req, res: Response) => {
+  try {
+    const roomSnap = await db.collection('storageRooms').doc(String(req.params.roomId)).get();
+    if (!roomSnap.exists) { res.status(404).json({ error: 'Baulera no encontrada' }); return; }
+    const room = roomSnap.data() as Record<string, unknown>;
+    if (room['status'] !== 'occupied') { res.status(409).json({ error: 'La baulera no está ocupada' }); return; }
+    const code = String(room['space'] || room['name'] || '');
+    const resId = String(room['reservationId'] || '');
+    const reserva = resId ? await getReservation(resId) : null;
+    const cust = room['customerId'] ? (await db.collection('customers').doc(String(room['customerId'])).get()).data() as Record<string, unknown> | undefined : undefined;
+    const emailInq = String(room['tenantEmail'] || reserva?.customerEmail || cust?.['email'] || '').trim().toLowerCase();
+
+    // Mercado Pago es la fuente de los cobros: si no responde, NO se calcula (ni "debe todo" ni "no debe").
+    let subs: Awaited<ReturnType<typeof searchSubscriptionsCached>>;
+    try { subs = await searchSubscriptionsCached(); }
+    catch { res.status(502).json({ error: 'Mercado Pago no responde: no se puede calcular la deuda ahora. Probá de nuevo en unos minutos.' }); return; }
+    const delCodigo = subs.filter((s) => codigoDeRef(s.externalReference) === canon(code));
+    const orden = ['authorized', 'paused', 'pending'];
+    const porVenta = reserva?.mpPreapprovalId ? subs.find((s) => s.id === reserva.mpPreapprovalId) : undefined;
+    const viva = delCodigo.filter((s) => orden.includes(s.status)).sort((a, b) => orden.indexOf(a.status) - orden.indexOf(b.status))[0];
+    // Una suscripción CANCELADA solo vale si es del inquilino actual (mismo email): puede ser de uno anterior.
+    const cancelada = delCodigo.filter((s) => s.status === 'cancelled' && !!emailInq && s.payerEmail.trim().toLowerCase() === emailInq)
+      .sort((a, b) => String(b.lastModified || '').localeCompare(String(a.lastModified || '')))[0];
+    const sub = porVenta || viva || cancelada || null;
+    const historial = sub ? await getChargeHistory(sub.id) : [];
+
+    const [deudas, transferidos, tablas] = await Promise.all([debtsByBaulera(), transferPeriodsByBaulera(), loadTablas(String(room['branchId'] || 'nordelta'))]);
+    const est = deudas.get(code.trim().toUpperCase());
+    const pagados = new Set<string>([...(est ? est.pagadas : []), ...(transferidos.get(canon(code)) || [])]);
+    // Pago por adelantado (pago único): los meses que cubrió están pagos.
+    const inicioIso = String(reserva?.startDate || cust?.['startDate'] || room['assignedAt'] || sub?.dateCreated || '');
+    if (reserva?.paymentMode === 'onetime' && /^\d{4}-\d{2}/.test(String(reserva.startDate || ''))) {
+      mesesDesde(String(reserva.startDate).slice(0, 7), Math.min(24, Number(reserva.paidMonths) || Number(reserva.duration) || 0)).forEach((p) => pagados.add(p));
+    }
+    const pend = est?.pendiente || null;
+    const r = calcularDeuda({
+      hoy: hoyAR(), m2: Number(room['areaM2']) || 0,
+      precioFicha: Number(room['price']) || 0,
+      precioEspecial: (room['priceOverride'] !== undefined && room['priceOverride'] !== null) || room['lockPrice'] === true,
+      sub: sub ? { status: sub.status } : null, historial, pagados,
+      linkPendiente: pend ? { periodos: pend.periodos && pend.periodos.length ? pend.periodos : [pend.periodo], sentAt: String(pend.sentAt) } : null,
+      tablas, inicio: /^\d{4}-\d{2}/.test(inicioIso) ? inicioIso.slice(0, 7) : undefined,
+    });
+    res.json({
+      baulera: code, m2: Number(room['areaM2']) || 0, email: emailInq || null,
+      debito: sub ? sub.status : null,
+      linkPendiente: pend ? { id: pend.id, monto: pend.monto, sentAt: pend.sentAt, periodos: pend.periodos && pend.periodos.length ? pend.periodos : [pend.periodo] } : null,
+      ...r,
+    });
+  } catch (err) {
+    console.error('GET /admin/reservations/deuda-completa error:', err);
+    res.status(500).json({ error: 'No se pudo calcular la deuda' });
+  }
+});
+
 // POST /admin/reservations/deuda — SPEC cobros-alineados §5: genera un PAGO ÚNICO por un mes
 // adeudado (o un proporcional). NO crea suscripción (la del cliente sigue viva sola). El webhook
 // marca la deuda pagada cuando el cliente paga → apaga el titileo. Body: { bauleraCodigo, monto,
@@ -1051,12 +1087,28 @@ adminReservationsRouter.post('/deuda', requireAuth, async (req, res: Response) =
     if (!code) { res.status(400).json({ error: 'Falta la baulera' }); return; }
     if (!(montoNum > 0)) { res.status(400).json({ error: 'Poné el monto de la deuda' }); return; }
     if (!mail) { res.status(400).json({ error: 'Falta el email del cliente para mandarle el link' }); return; }
+    // DEUDA COMPLETA (02/12/2026): el link puede cubrir VARIOS meses. `periodos` = todos los meses.
+    const periodos = [...new Set((Array.isArray((req.body || {}).periodos) ? (req.body || {}).periodos as unknown[] : []).map(String))].sort();
+    if (periodos.length > 12 || periodos.some((p) => !esMes(p))) { res.status(400).json({ error: 'Los meses de la deuda no son válidos' }); return; }
 
     // GUARD anti-doble-link EN EL SERVER (auditoría v3 C1): el guard del front depende de una
     // pantalla fresca — con 2 operadores (o una pestaña vieja) se generaban 2 links vivos para el
     // mismo mes → el cliente podía pagar dos veces. Si ya hay una deuda pendiente para esta
     // baulera, NO se crea otra: 409 con el link vigente (el front lo muestra para reenviar).
-    const viva = await getPendingDebtByBaulera(code);
+    let viva = await getPendingDebtByBaulera(code);
+    // Reemplazo explícito: el link nuevo (deuda completa) ANULA el viejo en el mismo paso, así nunca
+    // quedan dos links vivos. Solo si el operador lo confirmó y mandó el id del link que está viendo.
+    if (viva && String((req.body || {}).reemplazarDeudaId || '') === viva.id) {
+      let linkVencido = false;
+      if (viva.mpPreferenceId && !String(viva.mpPreferenceId).startsWith('emu-')) {
+        try { await expirePreference(String(viva.mpPreferenceId)); linkVencido = true; }
+        catch (e) { console.warn(`[deuda] MP no venció la preference ${viva.mpPreferenceId} (anulo igual):`, e); }
+      }
+      const quien = String((req as unknown as { email?: string }).email || 'admin');
+      await anularDebt(viva.id, quien);
+      await logAudit({ actor: quien, via: 'admin', action: 'deuda_anulada', entity: 'debt', entityId: viva.id, detail: { baulera: viva.bauleraCodigo, periodo: viva.periodo, monto: viva.monto, linkVencido, motivo: 'reemplazada por un link de deuda completa' } });
+      viva = null;
+    }
     if (viva) {
       res.status(409).json({
         error: `Ya hay un link de deuda VIVO para ${code} ($${viva.monto.toLocaleString('es-AR')}, ${viva.tipo}, enviado el ${String(viva.sentAt).slice(0, 10)}). Reenviale ese — no se genera otro.`,
@@ -1066,7 +1118,9 @@ adminReservationsRouter.post('/deuda', requireAuth, async (req, res: Response) =
     }
 
     const t: DebtTipo = tipo === 'proporcional' ? 'proporcional' : 'mes_adeudado';
-    const per = String(periodo || new Date().toISOString().slice(0, 7));
+    const per = periodos[0] || String(periodo || new Date().toISOString().slice(0, 7));
+    const pers = periodos.length ? periodos : [per];
+    let perCobrado = per;
 
     // AVISO "ESTE MES YA SE COBRÓ" (13/08, caso A1-029): el débito rebotó el 5, MP reintentó y
     // cobró solo el 8, y el 11 igual se generó un link de deuda por ese mes → deuda que nadie iba
@@ -1080,11 +1134,12 @@ adminReservationsRouter.post('/deuda', requireAuth, async (req, res: Response) =
         const sub = subs.find((s) => (s.status === 'authorized' || s.status === 'pending') && codigoDeRef(s.externalReference) === canon(code));
         // Fuente: los PAGOS reales (/v1/payments), no el invoice — el invoice puede seguir mostrando
         // el intento rechazado aunque el reintento haya entrado (caso A1-029, 13/08).
-        const cobro = sub ? await findApprovedPaymentForPeriod(sub.externalReference, per) : null;
+        let cobro: { amount: number; date: string } | null = null;
+        for (const p of pers) { cobro = sub ? await findApprovedPaymentForPeriod(sub.externalReference, p) : null; if (cobro) { perCobrado = p; break; } }
         if (cobro) {
           res.status(409).json({
-            error: `OJO: MP ya cobró ${per} de ${code} — $${cobro.amount.toLocaleString('es-AR')} aprobado el ${String(cobro.date).slice(0, 10)}. Si generás el link igual y el cliente lo paga, paga ese mes DOS VECES.`,
-            yaCobrado: true, cobro: { fecha: cobro.date, monto: cobro.amount, periodo: per },
+            error: `OJO: MP ya cobró ${perCobrado} de ${code} — $${cobro.amount.toLocaleString('es-AR')} aprobado el ${String(cobro.date).slice(0, 10)}. Si generás el link igual y el cliente lo paga, paga ese mes DOS VECES.`,
+            yaCobrado: true, cobro: { fecha: cobro.date, monto: cobro.amount, periodo: perCobrado },
           });
           return;
         }
@@ -1093,9 +1148,16 @@ adminReservationsRouter.post('/deuda', requireAuth, async (req, res: Response) =
 
     const debtId = `deuda-${code}-${per}-${crypto.randomBytes(4).toString('hex')}`;
     const rango = `${desde ? String(desde) : ''}${hasta ? ' al ' + String(hasta) : ''}`.trim();
-    const titulo = t === 'proporcional'
-      ? `Mi Container ${code} — proporcional ${rango || per}`
-      : `Mi Container ${code} — mes adeudado ${rango || per}`;
+    const mmAaaa = (p: string) => `${p.slice(5)}/${p.slice(0, 4)}`;
+    const titulo = pers.length > 1
+      ? `Mi Container ${code} — ${pers.length} meses adeudados: ${mmAaaa(pers[0])} a ${mmAaaa(pers[pers.length - 1])}`
+      : t === 'proporcional'
+        ? `Mi Container ${code} — proporcional ${rango || per}`
+        : `Mi Container ${code} — mes adeudado ${rango || per}`;
+    // Con varios meses, el período que se muestra después ("✓ Pagó deuda") es del primero al último.
+    const finDeMes = (p: string) => new Date(Date.UTC(Number(p.slice(0, 4)), Number(p.slice(5)), 0)).toISOString().slice(0, 10);
+    const desdeFinal = desde ? String(desde) : pers.length > 1 ? `${pers[0]}-01` : null;
+    const hastaFinal = hasta ? String(hasta) : pers.length > 1 ? finDeMes(pers[pers.length - 1]) : null;
 
     const { preferenceId, initPoint } = process.env.FUNCTIONS_EMULATOR === 'true'
       ? { preferenceId: `emu-${debtId}`, initPoint: `https://www.mercadopago.com.ar/checkout/emulator?deuda=${debtId}` }
@@ -1103,7 +1165,7 @@ adminReservationsRouter.post('/deuda', requireAuth, async (req, res: Response) =
 
     await createDebt({
       id: debtId, bauleraCodigo: code, reservationId: reservationId ? String(reservationId) : null,
-      periodo: per, desde: desde ? String(desde) : null, hasta: hasta ? String(hasta) : null,
+      periodo: per, periodos: pers.length > 1 ? pers : null, desde: desdeFinal, hasta: hastaFinal,
       tipo: t, monto: montoNum, sentAt: new Date().toISOString(),
       sentBy: String((req as unknown as { email?: string }).email || 'admin'),
       mpPreferenceId: preferenceId, initPoint, email: mail, cliente: cliente ? String(cliente) : null,
@@ -1112,11 +1174,11 @@ adminReservationsRouter.post('/deuda', requireAuth, async (req, res: Response) =
 
     await logAudit({
       actor: (req as unknown as { email?: string }).email || 'admin', via: 'admin', action: 'deuda_link_generado',
-      entity: 'debt', entityId: debtId, detail: { baulera: code, monto: montoNum, tipo: t, periodo: per, email: mail },
+      entity: 'debt', entityId: debtId, detail: { baulera: code, monto: montoNum, tipo: t, periodo: per, periodos: pers, email: mail },
     });
     invalidateRechazadosCache(); // la baulera pasa a violeta (deuda con link enviado) al toque
 
-    res.status(201).json({ debtId, initPoint, tipo: t, monto: montoNum, periodo: per, email: mail });
+    res.status(201).json({ debtId, initPoint, tipo: t, monto: montoNum, periodo: per, periodos: pers, email: mail });
   } catch (err) {
     console.error('POST /admin/reservations/deuda error:', err);
     res.status(500).json({ error: 'No se pudo generar el link de deuda', detail: err instanceof Error ? err.message : String(err) });

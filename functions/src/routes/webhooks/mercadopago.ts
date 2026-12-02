@@ -10,6 +10,7 @@ import { sendActivationEmail } from '../../services/customerAuth.service';
 import { getPaymentDetail, getSubscriptionStatus, getPreapprovalDetail, setPreapprovalExternalReference, invalidateSubsCache, MpPaymentDetail } from '../../services/mercadopago.service';
 import { markDebtPaid, getDebt } from '../../services/debts.service';
 import { invalidateRechazadosCache } from '../admin/pricing';
+import { programarBaja } from '../../services/bajas.service';
 import { Reservation } from '../../models/reservation.model';
 
 export const mpWebhookRouter = Router();
@@ -351,8 +352,15 @@ async function processWebhook(body: Record<string, unknown>): Promise<void> {
       bajaGestionada: false,
     } as any);
 
+    // BAJA CON FECHA (02/12/2026): si el cliente estaba ACTIVO, la baulera queda ocupada hasta el
+    // fin del período y después se libera sola (bajas.service). Si algo falla, se libera ya, como antes.
+    let ocupaHasta: string | null = null;
+    if (reservation.status === 'active') {
+      try { ocupaHasta = await programarBaja(reservation); }
+      catch (e) { console.warn('[mp-webhook] no se pudo programar la baja (libero ahora)', e); }
+    }
     // Liberar la baulera para que vuelva a estar disponible.
-    if (reservation.storageRoomId) {
+    if (reservation.storageRoomId && !ocupaHasta) {
       const roomRef = db.collection('storageRooms').doc(reservation.storageRoomId);
       // Desanexar TAMBIÉN el puntero del CLIENTE a esta baulera (auditoría integridad 16/07):
       // customers.bauleraCodigo quedaba apuntando para siempre → tras revender, el fallback de
@@ -393,6 +401,7 @@ async function processWebhook(body: Record<string, unknown>): Promise<void> {
         baulera: reservation.storageRoomId || null,
         dadaDeBajaPor: cancelledBy,
         mpStatus: rawStatus,
+        ocupaHasta,
       },
     });
 

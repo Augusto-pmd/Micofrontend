@@ -9,6 +9,7 @@ export interface Debt {
   bauleraCodigo: string;
   reservationId?: string | null;
   periodo: string;        // 'YYYY-MM' del mes que se cobra (ancla para cruzar con el rechazo de MP)
+  periodos?: string[] | null; // deuda completa (02/12/2026): TODOS los meses que cubre el link; al pagarse quedan saldados todos
   desde?: string | null;  // 'YYYY-MM-DD'
   hasta?: string | null;
   tipo: DebtTipo;
@@ -68,7 +69,7 @@ export async function debtsByBaulera(): Promise<Map<string, DebtEstado>> {
     if (!key) return;
     if (!m.has(key)) m.set(key, { pendiente: null, pagadas: new Set<string>(), pagadasDetalle: [] });
     const e = m.get(key)!;
-    if (d.status === 'paid') { e.pagadas.add(d.periodo); e.pagadasDetalle.push(d); }
+    if (d.status === 'paid') { e.pagadas.add(d.periodo); (d.periodos || []).forEach((p) => e.pagadas.add(p)); e.pagadasDetalle.push(d); }
     else if (d.status === 'pending') {
       // el pendiente más reciente gana (por si se regeneró el link)
       if (!e.pendiente || String(d.sentAt) > String(e.pendiente.sentAt)) e.pendiente = d;

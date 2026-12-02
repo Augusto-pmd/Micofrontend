@@ -101,10 +101,14 @@ describe('venta por transferencia', () => {
     expect(await n('reservations')).toBe(0);
   });
   it('sin precio cargado no vende', async () => { precio = null; expect((await venta()).status).toBe(400); });
-  it('al liberar la baulera se borra la marca de transferencia', async () => {
+  it('la baja deja la baulera ocupada hasta el fin de lo pagado; al liberarla se borra la marca de transferencia', async () => {
     const v = await venta();
-    expect((await request(app).post(`/r/${v.body.reservationId}/cancel`).send({})).status).toBe(200);
-    expect(await room()).toMatchObject({ status: 'available', paymentMethod: null });
+    const baja = await request(app).post(`/r/${v.body.reservationId}/cancel`).send({});
+    expect(baja.status).toBe(200);
+    expect(baja.body.roomFreed).toBe(false);
+    expect(await room()).toMatchObject({ status: 'occupied', paymentMethod: 'transferencia', bajaProgramada: baja.body.ocupaHasta });
+    expect((await request(app).post('/r/liberar-baulera').send({ roomId: 'r1' })).status).toBe(200);
+    expect(await room()).toMatchObject({ status: 'available', paymentMethod: null, bajaProgramada: null });
   });
   it('al reasignar, la marca y los meses pagados siguen al cliente', async () => {
     await db.collection('storageRooms').doc('r2').set({ space: 'A1-002', status: 'available', areaM2: 5, branchId: 'nordelta', price: 100 });

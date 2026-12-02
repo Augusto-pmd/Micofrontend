@@ -7,6 +7,7 @@ import { FieldValue } from 'firebase-admin/firestore';
 import { updateSubscriptionAmount, updatePlanAmount, searchSubscriptions, searchSubscriptionsCached, invalidateSubsCache, getLastChargedMap, getLastChargeAttempt, findApprovedPaymentForPeriod, searchPlans, invalidatePlansCache, cancelSubscription, cancelPlan, MpSubscription } from '../../services/mercadopago.service';
 import { debtsByBaulera } from '../../services/debts.service';
 import { transferPeriodsByBaulera } from '../../services/transfer.service';
+import { recordTariffSnapshot } from '../../services/deudaCompleta.service';
 import { planKey } from '../../services/planCatalog.service';
 import { logAudit } from '../../services/audit.service';
 import { canon, codeOf } from '../../utils/bauleraCode'; // criterio ÚNICO de igualdad de código (unificación 30/07)
@@ -92,6 +93,9 @@ pricingRouter.put('/branch/:branchId', verifyToken, async (req: Request, res: Re
         { byM2: byM2 || {}, updatedAt: today }, { merge: true });
     }
     const merged = await getPricingByM2(req.params.branchId);
+    // Historia de tarifas: un cliente que debe meses viejos paga cada uno al precio de ese mes.
+    if (effectiveDate && String(effectiveDate) > today) await recordTariffSnapshot(req.params.branchId, String(effectiveDate), { ...merged, ...(byM2 || {}) });
+    else await recordTariffSnapshot(req.params.branchId);
     res.json({ branchId: req.params.branchId, byM2: merged, effectiveDate: effectiveDate || today });
   } catch (err) {
     console.error('PUT /pricing-engine/branch error:', err);
@@ -113,10 +117,11 @@ pricingRouter.put('/branch/:branchId', verifyToken, async (req: Request, res: Re
 // ============================================================================
 
 interface ResLite { reservationId: string; m2: number; customerName: string; customerEmail: string; monthly: number; }
-interface RentedUnit { m2: number; name: string; email: string; dni: string; monthly: number; code: string; transfer?: boolean }
+interface RentedUnit { m2: number; name: string; email: string; dni: string; monthly: number; code: string; transfer?: boolean; baja?: boolean }
 // Baulera que paga por TRANSFERENCIA: nunca se asocia a una suscripción solo por coincidir el email
 // (caso: el mismo cliente tiene una baulera por Mercado Pago y otra por transferencia). Por código sí.
-const emailParaMp = (u: { email?: string; transfer?: boolean }): string => (u.transfer ? '' : (u.email || '').trim().toLowerCase());
+// Lo mismo una baulera con BAJA en curso: su débito ya está cancelado.
+const emailParaMp = (u: { email?: string; transfer?: boolean; baja?: boolean }): string => (u.transfer || u.baja ? '' : (u.email || '').trim().toLowerCase());
 interface Target {
   id: string;              // preapprovalId (unico)
   cliente: string;
@@ -240,7 +245,7 @@ async function buildRentedUnits(): Promise<RentedUnit[]> {
     if (!email && cn) email = emailByContract.get(cn) || '';
     if (!email && dni) email = emailByDni.get(dni) || '';
     if (!email && name) email = emailByName.get(name.trim().toLowerCase()) || '';
-    units.push({ m2, name, email, dni, monthly: Number(r['price']) || 0, code: String(r['space'] || r['name'] || ''), transfer: r['paymentMethod'] === 'transferencia' });
+    units.push({ m2, name, email, dni, monthly: Number(r['price']) || 0, code: String(r['space'] || r['name'] || ''), transfer: r['paymentMethod'] === 'transferencia', baja: !!r['bajaProgramada'] });
   });
   return units;
 }

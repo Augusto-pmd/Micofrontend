@@ -1,4 +1,5 @@
 import { Router, Request, Response } from 'express';
+import { liberarBajasVencidas } from '../../services/bajas.service';
 import { db } from '../../config/firebase';
 import { verifyToken } from '../../middleware/verifyToken';
 import { paginate } from '../../utils/pagination';
@@ -76,6 +77,7 @@ storageRoomsRouter.get('/', verifyToken, async (req: Request, res: Response) => 
     const buildingId = req.query['buildingId'] as string | undefined;
     const search = (req.query['search'] as string | undefined)?.toLowerCase();
 
+    await liberarBajasVencidas().catch((e) => console.error('[bajas] liberación automática falló:', e));
     const buildings = await getBuildingMap();
 
     // where() ANTES de orderBy para usar índice compuesto

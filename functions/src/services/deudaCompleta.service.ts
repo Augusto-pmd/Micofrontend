@@ -71,6 +71,7 @@ export interface EntradaDeuda {
   pagados: Set<string>;                          // meses pagados por link de deuda, transferencia o adelanto
   linkPendiente: { periodos: string[]; sentAt: string } | null;
   tablas: TablaTarifas[];
+  inicio?: string;                               // 'YYYY-MM' en que este inquilino empezó: lo anterior no es suyo
 }
 export interface ResultadoDeuda { estado: 'ok' | 'sin_datos'; meses: MesDeuda[]; total: number; avisos: string[]; ultimoPago: string | null }
 
@@ -84,14 +85,18 @@ const ddmm = (iso: string): string => { const m = String(iso).match(/^(\d{4})-(\
 export function calcularDeuda(e: EntradaDeuda): ResultadoDeuda {
   const mesHoy = e.hoy.slice(0, 7);
   const avisos: string[] = [];
-  const aprobados = new Set(e.historial.filter((c) => c.status === 'approved').map((c) => c.period));
+  // Pagos y cobros anteriores al inicio de este inquilino son de OTRO ocupante: no cuentan.
+  const suyo = (p: string) => !e.inicio || p >= e.inicio;
+  const historial = e.historial.filter((c) => suyo(c.period));
+  const pagados = new Set([...e.pagados].filter(suyo));
+  const aprobados = new Set(historial.filter((c) => c.status === 'approved').map((c) => c.period));
   const rechazo = new Map<string, MpCharge>();
-  for (const c of e.historial) if (c.status === 'rejected' && !rechazo.has(c.period)) rechazo.set(c.period, c);
-  const pagado = (p: string) => aprobados.has(p) || e.pagados.has(p);
+  for (const c of historial) if (c.status === 'rejected' && !rechazo.has(c.period)) rechazo.set(c.period, c);
+  const pagado = (p: string) => aprobados.has(p) || pagados.has(p);
 
-  const conocidos = [...aprobados, ...e.pagados].filter((p) => p <= mesHoy).sort();
+  const conocidos = [...aprobados, ...pagados].filter((p) => p <= mesHoy).sort();
   const ultimoPago = conocidos.length ? conocidos[conocidos.length - 1] : null;
-  const intentos = e.historial.map((c) => c.period).sort();
+  const intentos = historial.map((c) => c.period).sort();
   let desde = ultimoPago ? sumarMes(ultimoPago, 1) : intentos[0] || '';
   if (!desde) {
     return { estado: 'sin_datos', meses: [], total: 0, ultimoPago: null, avisos: ['No hay cobros de Mercado Pago ni transferencias registradas para esta baulera: el sistema no tiene de dónde saber qué meses pagó.'] };

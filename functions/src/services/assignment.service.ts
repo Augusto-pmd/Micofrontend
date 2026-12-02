@@ -1,5 +1,6 @@
 import { db } from '../config/firebase';
 import { Reservation } from '../models/reservation.model';
+import { liberarBajasVencidas } from './bajas.service';
 
 const HOLD_MINUTES = 20;
 
@@ -8,6 +9,8 @@ const HOLD_MINUTES = 20;
 // tomada hasta que el staff aprieta "Dar de baja" en Ventas en curso (proceso de Lucas: una baulera
 // con link mandado no se vuelve a ofrecer hasta saber si el cliente contrata o no).
 export async function releaseExpiredHolds(branchId?: string): Promise<number> {
+  // Bajas con fecha ya vencida: la baulera vuelve a estar disponible (ver bajas.service).
+  await liberarBajasVencidas().catch((e) => console.error('[bajas] liberación automática falló:', e));
   const nowIso = new Date().toISOString();
   let q: FirebaseFirestore.Query = db.collection('storageRooms').where('status', '==', 'reserved');
   if (branchId) q = q.where('branchId', '==', branchId);
