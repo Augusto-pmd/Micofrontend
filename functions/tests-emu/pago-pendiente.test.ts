@@ -141,7 +141,8 @@ describe('link de suscripción para quien ya ocupa', () => {
     expect(String(planPedido[0]['ventaId'])).toMatch(/^RS/);
     fallaPlan = false;
     expect((await request(app).post('/p/r1/link').send({ desde: 'proximo_1' })).body).toMatchObject({ desde: 'proximo_1', monto: 250000 });
-    expect(planPedido[1]).toMatchObject({ amount: 250000, freeQty: diasHastaEl1(hoyAR()) });
+    expect(planPedido[1]).toMatchObject({ amount: 250000, freeQty: diasHastaEl1(hoyAR()), leyenda: 'primer debito el 1' });
+    expect(planPedido[0]['leyenda']).toBeUndefined();
     expect(llamadas).toEqual(['plan:plan-real-1']); // el segundo link mató al primero
   });
   it('baulera libre → 409; sin precio → 400; importe inválido → 400', async () => {

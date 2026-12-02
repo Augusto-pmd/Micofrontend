@@ -337,7 +337,7 @@ export type FreeTrialUnit = 'days' | 'months';
 // billingDay (SPEC cobros-alineados §4, spike 13/07): el plan cobra ese día fijo del mes y MP
 // PRORRATEA solo el primer cobro (billing_day_proportional) — verificado con prueba real:
 // devuelve transaction_amount_proportional calculado. free_trial + billing_day conviven.
-export async function createPlan(params: { m2: number; amount: number; freeTrialQty?: number; freeTrialUnit?: FreeTrialUnit; billingDay?: number; bauleraCodigo?: string }): Promise<MpPlanCreated> {
+export async function createPlan(params: { m2: number; amount: number; freeTrialQty?: number; freeTrialUnit?: FreeTrialUnit; billingDay?: number; bauleraCodigo?: string; leyenda?: string }): Promise<MpPlanCreated> {
   const accessToken = process.env.MP_ACCESS_TOKEN;
   if (!accessToken) throw new Error('MP_ACCESS_TOKEN not configured');
   const q = Number(params.freeTrialQty) || 0;
@@ -358,7 +358,9 @@ export async function createPlan(params: { m2: number; amount: number; freeTrial
   // plan no tiene doc local — sin eso, Tarifas queda ciega para esos planes.
   const cod = String(params.bauleraCodigo || '').trim();
   const reason = (`Baulera ${cod ? `${cod} ${params.m2}m2` : `${params.m2}m2`}` +
-    (q > 0 ? ` (${q} ${unidad} gratis)` : '')).slice(0, 60); // el slice es el cinturón: MP nunca 400 por largo
+    // `leyenda` reemplaza el texto del período sin cobro cuando NO es una promo (re-suscripción de
+    // quien ya ocupa: decirle "gratis" a alguien con pago pendiente sería un mensaje equivocado).
+    (q > 0 ? ` (${params.leyenda || `${q} ${unidad} gratis`})` : '')).slice(0, 60); // el slice es el cinturón: MP nunca 400 por largo
   const autoRecurring: Record<string, unknown> = {
     frequency: 1,
     frequency_type: 'months',

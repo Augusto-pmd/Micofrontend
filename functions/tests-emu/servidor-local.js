@@ -21,6 +21,12 @@ subs.getChargeHistory = async (id) => (id === 'sub-a1007' ? [
   { period: '2026-07', date: '2026-07-03T10:00:00.000-03:00', amount: 259875, status: 'rejected' },
   { period: '2026-06', date: '2026-06-01T10:00:00.000-03:00', amount: 259875, status: 'approved' },
 ] : []);
+// Re-suscripcion simulada: el aviso de Mercado Pago con id "sim-<planId>" equivale a que el cliente
+// se adhirio con ese link (POST /webhooks/mp {type:'subscription_preapproval',data:{id}}).
+subs.getPreapprovalDetail = async (id) => (String(id).startsWith('sim-') ? { status: 'authorized', planId: String(id).slice(4), externalReference: '', payerEmail: 'cliente@prueba.test', payerId: '1' } : null);
+subs.setPreapprovalExternalReference = async () => true;
+subs.cancelSubscription = async () => undefined;
+subs.getSubscriptionStatus = async () => 'paused';
 const { api } = require('../lib/index.js');
 const { db } = require('../lib/config/firebase.js');
 
@@ -50,6 +56,13 @@ const { db } = require('../lib/config/firebase.js');
   }
   // Baja en curso: el cliente se dio de baja y conserva la baulera hasta fin de mes.
   await db.collection('storageRooms').doc('A3-010').set({ bajaProgramada: '2026-12-31', bajaReservationId: '' }, { merge: true });
+  // Pago pendiente: A0-011 bloqueada con alguien adentro (para marcarla a mano); A3-012 ya marcada
+  // por una baja vencida; A3-020 marcada y con un link de suscripcion al que le quedan 4 horas.
+  await room('A0-011', { floor: 'PB', areaM2: 9, price: 250000, status: 'blocked', blockReason: 'Ocupada, pendiente de regularizar el pago' });
+  await db.collection('storageRooms').doc('A3-012').set({ pagoPendiente: true, pagoPendienteDesde: '2026-12-01', pagoPendienteMotivo: 'baja_vencida', customerId: 'c12' }, { merge: true });
+  await db.collection('customers').doc('c12').set({ fullName: 'Cliente 12', firstName: 'Cliente', lastName: '12', email: 'doce@prueba.test', phone: '1155550012', dni: '30121212', createdAt: now, bauleraCodigo: 'A3-012', storageRoomId: 'A3-012' });
+  const hace44 = new Date(Date.now() - 44 * 3600000).toISOString();
+  await db.collection('storageRooms').doc('A3-020').set({ pagoPendiente: true, pagoPendienteDesde: '2026-11-01', pagoPendienteMotivo: 'manual', resuscripcion: { planId: 'emu-plan-rs-A320-prueba', initPoint: 'https://www.mercadopago.com.ar/subscriptions/emulator-plan?rs=A3-020', monto: 100000, desde: 'hoy', creadaAt: hace44, creadaPor: 'prueba', vence: new Date(Date.now() + 4 * 3600000).toISOString() } }, { merge: true });
   await db.collection('customers').doc('c1').set({ fullName: 'Cliente Uno', firstName: 'Cliente', lastName: 'Uno', email: 'uno@prueba.test', phone: '1155550001', dni: '30111222', createdAt: now, bauleraCodigo: 'A1-001', storageRoomId: 'A1-001' });
   await db.collection('customers').doc('c2').set({ fullName: 'Cliente Sin Mail', firstName: 'Cliente', lastName: 'Sin Mail', email: '-', phone: '-', dni: '30-11111111-4', createdAt: now });
   http.createServer(api).listen(5055, '127.0.0.1', () => console.log('listo en http://127.0.0.1:5055'));

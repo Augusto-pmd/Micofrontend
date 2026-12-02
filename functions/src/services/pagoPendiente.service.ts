@@ -123,7 +123,7 @@ export async function generarLinkResuscripcion(p: { roomId: string; monto?: numb
   const ventaId = `RS${Date.now().toString(36)}`;
   const plan = process.env.FUNCTIONS_EMULATOR === 'true'
     ? { planId: `emu-plan-rs-${canon(code)}-${ventaId}`, initPoint: `https://www.mercadopago.com.ar/subscriptions/emulator-plan?rs=${encodeURIComponent(code)}` }
-    : await getOrCreateAlignedPlan({ m2: Number(room['areaM2']) || 0, amount: monto, freeQty: desde === 'proximo_1' ? diasHastaEl1(hoy) : 0, freeUnit: 'days', bauleraCodigo: code, ventaId });
+    : await getOrCreateAlignedPlan({ m2: Number(room['areaM2']) || 0, amount: monto, freeQty: desde === 'proximo_1' ? diasHastaEl1(hoy) : 0, freeUnit: 'days', bauleraCodigo: code, ventaId, leyenda: desde === 'proximo_1' ? 'primer debito el 1' : undefined });
   const creadaAt = new Date().toISOString();
   const link: Resuscripcion = { planId: plan.planId, initPoint: plan.initPoint, monto, desde, creadaAt, creadaPor: p.actor, vence: venceLink(Date.parse(creadaAt)) };
 

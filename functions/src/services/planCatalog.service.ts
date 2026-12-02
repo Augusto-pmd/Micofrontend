@@ -49,6 +49,7 @@ export function planKey(p: { m2: number; amount: number; freeQty?: number; freeU
 
 export async function getOrCreateAlignedPlan(p: {
   m2: number; amount: number; freeQty?: number; freeUnit?: FreeTrialUnit; bauleraCodigo?: string; ventaId?: string;
+  leyenda?: string; // texto del título en lugar de "N dias gratis" (ver createPlan)
 }): Promise<MpPlanCreated> {
   const q = Math.max(0, Number(p.freeQty) || 0);
   const unit: FreeTrialUnit = p.freeUnit === 'days' ? 'days' : 'months';
@@ -70,7 +71,7 @@ export async function getOrCreateAlignedPlan(p: {
     return { planId, initPoint };
   }
 
-  const created = await createPlan({ m2: p.m2, amount: p.amount, freeTrialQty: q, freeTrialUnit: unit, billingDay: 1, bauleraCodigo: p.bauleraCodigo });
+  const created = await createPlan({ m2: p.m2, amount: p.amount, freeTrialQty: q, freeTrialUnit: unit, billingDay: 1, bauleraCodigo: p.bauleraCodigo, leyenda: p.leyenda });
   await ref.set({
     m2: p.m2, amount: p.amount,
     freeTrialQty: q > 0 ? q : null, freeTrialUnit: q > 0 ? unit : null,
