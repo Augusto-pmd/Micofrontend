@@ -13,6 +13,7 @@ import { invalidateRechazadosCache } from './pricing';
 import { getPricingByM2, recurringFor } from '../../services/pricing.service';
 import { registerTransfer, voidTransfer, validarTransferencia, mesesDesde, esMes, hoyAR, transferPeriodsByBaulera, TransferError } from '../../services/transfer.service';
 import { desanexarInquilinoDeBaulera, programarBaja } from '../../services/bajas.service';
+import { vencerLinks, venceLink } from '../../services/vencimientoLinks.service';
 import { calcularDeuda, loadTablas } from '../../services/deudaCompleta.service';
 import { generateReservationId } from '../../utils/generateId';
 import { logAudit } from '../../services/audit.service';
@@ -35,6 +36,7 @@ adminReservationsRouter.get('/', requireAuth, async (req, res: Response) => {
     const limit  = parseInt(req.query['limit']  as string) || 50;
     const status = req.query['status'] as string | undefined;
     const search = (req.query['search'] as string || '').toLowerCase();
+    await vencerLinks().catch((e) => console.error('[links-48h] vencimiento falló:', e));
 
     let query: admin.firestore.Query = db.collection('reservations')
       .orderBy('createdAt', 'desc');
@@ -74,6 +76,8 @@ adminReservationsRouter.get('/', requireAuth, async (req, res: Response) => {
         faceEnrollStatus: data['faceEnrollStatus'] || 'not_started',
         paymentMode:  data['paymentMode'] || 'subscription',
         rebillAt:     data['rebillAt'] || null, // recobro: cuándo se le envió link (para titilar violeta en el plano)
+        // Tope de 48 h: cuándo se cae el link si no se paga (solo ventas pendientes que no son recobro).
+        linkVence:    data['status'] === 'pending_payment' && !data['rebillAt'] && data['createdAt']?.toMillis ? venceLink(data['createdAt'].toMillis()) : null,
         // Timestamps
         createdAt: data['createdAt']?.toDate?.()?.toISOString() || null,
         cancelledAt: data['cancelledAt']?.toDate?.()?.toISOString() || null,
