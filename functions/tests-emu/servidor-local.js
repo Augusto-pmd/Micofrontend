@@ -28,6 +28,13 @@ const { db } = require('../lib/config/firebase.js');
   await room('A1-001', { status: 'occupied', currentTenant: 'Cliente Uno', customerId: 'c1' });
   await room('A1-002', {});
   await room('A1-003', {});
+  // Piso 3 inventado (mismas medidas que el sistema real, clientes ficticios) para ver el plano.
+  const m2p3 = (n) => (n <= 13 ? 3 : n === 14 ? 8 : n <= 31 ? 1.5 : n <= 34 ? 2 : n <= 51 ? 1.5 : n <= 63 ? 5 : 6);
+  for (let n = 1; n <= 64; n++) {
+    const code = 'A3-' + String(n).padStart(3, '0');
+    const status = n === 22 ? 'reserved' : n === 39 ? 'blocked' : n === 40 ? 'available' : 'occupied';
+    await room(code, { floor: '3', areaM2: m2p3(n), status, currentTenant: status === 'occupied' ? 'Cliente ' + n : null });
+  }
   await db.collection('customers').doc('c1').set({ fullName: 'Cliente Uno', firstName: 'Cliente', lastName: 'Uno', email: 'uno@prueba.test', phone: '1155550001', dni: '30111222', createdAt: now, bauleraCodigo: 'A1-001', storageRoomId: 'A1-001' });
   await db.collection('customers').doc('c2').set({ fullName: 'Cliente Sin Mail', firstName: 'Cliente', lastName: 'Sin Mail', email: '-', phone: '-', dni: '30-11111111-4', createdAt: now });
   http.createServer(api).listen(5055, '127.0.0.1', () => console.log('listo en http://127.0.0.1:5055'));
