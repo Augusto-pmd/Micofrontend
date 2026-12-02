@@ -33,7 +33,7 @@ const { db } = require('../lib/config/firebase.js');
   for (let n = 1; n <= 64; n++) {
     const code = 'A3-' + String(n).padStart(3, '0');
     const status = n === 22 ? 'reserved' : n === 39 ? 'blocked' : n === 40 ? 'available' : 'occupied';
-    await room(code, { floor: '3', areaM2: m2p3(n), status, currentTenant: status === 'occupied' ? 'Cliente ' + n : null });
+    await room(code, { floor: '3', areaM2: m2p3(n), status, currentTenant: status === 'occupied' ? (n === 5 ? 'Prueba <img src=x onerror=alert(1)> & Cia' : 'Cliente ' + n) : null, ...(n === 39 ? { blockReason: 'finaliza contrato', blockedUntil: '2026-12-31' } : {}) });
   }
   await db.collection('customers').doc('c1').set({ fullName: 'Cliente Uno', firstName: 'Cliente', lastName: 'Uno', email: 'uno@prueba.test', phone: '1155550001', dni: '30111222', createdAt: now, bauleraCodigo: 'A1-001', storageRoomId: 'A1-001' });
   await db.collection('customers').doc('c2').set({ fullName: 'Cliente Sin Mail', firstName: 'Cliente', lastName: 'Sin Mail', email: '-', phone: '-', dni: '30-11111111-4', createdAt: now });
