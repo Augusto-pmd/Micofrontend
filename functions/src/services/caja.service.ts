@@ -163,3 +163,22 @@ export async function setClose(month: string, invoicedNet: number | null, actor:
   if (invoicedNet !== null && !(Number.isFinite(invoicedNet) && invoicedNet >= 0)) throw new CajaError('invalido', 'Poné el facturado sin IVA');
   await closeCol().doc(month).set({ month, invoicedNet: invoicedNet ?? 0, removed: invoicedNet === null, by: actor, at: new Date().toISOString() });
 }
+
+// LO QUE FALTA DEBITAR EN EL MES EN CURSO (02/12/2026, pedido Augusto). La caja muestra lo cobrado
+// hasta hoy; como no todas las suscripciones debitan el 1°, al principio del mes el total parece
+// bajo. Esto informa, aparte y sin tocar ningún cálculo del fee:
+//  - cuántas suscripciones autorizadas hay y cuánto suman por mes (lo esperado), y
+//  - cuántas tienen su próximo débito todavía dentro de este mes (lo que falta debitar).
+// Fuente: la fecha de próximo débito que informa Mercado Pago por suscripción. Si Mercado Pago no la
+// informa, `faltan` va en null: no se estima.
+export interface PendienteMp { suscripciones: number; mensual: number; faltan: { cantidad: number; total: number; proximo: string | null } | null }
+export function pendienteDelMes(month: string, subs: Array<{ status: string; amount: number; nextPaymentDate?: string }>): PendienteMp {
+  const diaAR = (iso?: string): string => { const t = Date.parse(String(iso || '')); return Number.isFinite(t) ? new Date(t - 3 * 3600_000).toISOString().slice(0, 10) : ''; };
+  const suma = (l: Array<{ amount: number }>) => Math.round(l.reduce((t, x) => t + (Number(x.amount) || 0), 0) * 100) / 100;
+  const act = subs.filter((x) => x.status === 'authorized');
+  const conFecha = act.filter((x) => diaAR(x.nextPaymentDate));
+  if (!act.length || conFecha.length < act.length * 0.9) return { suscripciones: act.length, mensual: suma(act), faltan: null };
+  const pend = conFecha.filter((x) => diaAR(x.nextPaymentDate).startsWith(month));
+  const dias = pend.map((x) => diaAR(x.nextPaymentDate)).sort();
+  return { suscripciones: act.length, mensual: suma(act), faltan: { cantidad: pend.length, total: suma(pend), proximo: dias[0] || null } };
+}

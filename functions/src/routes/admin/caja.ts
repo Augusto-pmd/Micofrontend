@@ -2,7 +2,8 @@ import { Router, Request, Response } from 'express';
 import { AuthenticatedRequest } from '../../middleware/requireAuth';
 import { fetchMonth } from '../../services/mpPayments.service';
 import { transfersOfMonth, esMes, hoyAR } from '../../services/transfer.service';
-import { armarCaja, addExpense, voidExpense, expensesUpTo, getClose, setClose, CajaError } from '../../services/caja.service';
+import { armarCaja, addExpense, voidExpense, expensesUpTo, getClose, setClose, pendienteDelMes, CajaError } from '../../services/caja.service';
+import { searchSubscriptionsCached } from '../../services/mercadopago.service';
 import { logAudit } from '../../services/audit.service';
 
 // CAJA DEL MES — solo dueños (requireOwner se monta en index.ts).
@@ -61,6 +62,11 @@ cajaRouter.get('/:month', async (req: Request, res: Response) => {
       res.json({ month, mpError: mp.error, caja: null, mp: null, transfers, gastos, close });
       return;
     }
-    res.json({ month, mpError: null, mp, caja: armarCaja({ month, mp, transfers: totalTransf, expenses, close }), transfers, gastos, close });
+    // Solo en el mes en curso: lo esperado por suscripciones y lo que falta debitar. Es un dato
+    // aparte (no entra en ningún total); si Mercado Pago no lo da, simplemente no se muestra.
+    const pendienteMp = month === hoyAR().slice(0, 7)
+      ? await searchSubscriptionsCached().then((subs) => pendienteDelMes(month, subs)).catch(() => null)
+      : null;
+    res.json({ month, mpError: null, mp, caja: armarCaja({ month, mp, transfers: totalTransf, expenses, close }), pendienteMp, transfers, gastos, close });
   } catch (err) { fail(res, err, 'GET'); }
 });

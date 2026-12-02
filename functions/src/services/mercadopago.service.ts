@@ -549,6 +549,7 @@ export interface MpSubscription {
   lastModified?: string;     // fecha del ultimo cambio de la suscripcion (last_modified) — incluye cambios de monto
   planId?: string;           // preapproval_plan_id: presente si la sub NACIÓ de un plan (mes gratis)
   dateCreated?: string;      // date_created: para barrer pendings viejas (checkouts abandonados)
+  nextPaymentDate?: string;  // next_payment_date: cuándo es el próximo débito (caja: lo que falta debitar en el mes)
 }
 
 // Trae TODAS las suscripciones (preapprovals) de la cuenta con el status dado,
@@ -583,6 +584,7 @@ export async function searchSubscriptions(status?: string): Promise<MpSubscripti
         lastModified: String(r['last_modified'] ?? ''), // fecha del ultimo cambio de la sub (para reconciliar)
         planId: String(r['preapproval_plan_id'] ?? ''), // no-vacío = la sub nació de un plan (mes gratis)
         dateCreated: String(r['date_created'] ?? ''),
+        nextPaymentDate: String(r['next_payment_date'] ?? ''),
       });
     }
     offset += limit;

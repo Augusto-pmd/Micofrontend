@@ -16,6 +16,15 @@ mp.fetchMonth = async () => ({
 });
 // Caso de prueba A1-007: débito pausado desde agosto (julio se pagó con un link de deuda).
 subs.searchSubscriptionsCached = async () => [{ id: 'sub-a1007', status: 'paused', externalReference: 'MiContainer Baulera A1-007', payerEmail: 'siete@prueba.test', amount: 291000, reason: '', lastModified: '2026-08-20' }];
+// Caja del mes en curso: 3 suscripciones autorizadas de prueba; a dos les falta el débito de este mes.
+const subsBase = subs.searchSubscriptionsCached;
+const mesHoy = new Date(Date.now() - 3 * 3600000).toISOString().slice(0, 7);
+const mesSig = new Date(Date.UTC(Number(mesHoy.slice(0, 4)), Number(mesHoy.slice(5, 7)), 1)).toISOString().slice(0, 7);
+subs.searchSubscriptionsCached = async () => [...(await subsBase()),
+  { id: 'sub-p1', status: 'authorized', externalReference: 'MiContainer Baulera A3-001', payerEmail: 'p1@prueba.test', amount: 9000000, reason: '', nextPaymentDate: mesSig + '-01T10:00:00.000-04:00' },
+  { id: 'sub-p2', status: 'authorized', externalReference: 'MiContainer Baulera A3-002', payerEmail: 'p2@prueba.test', amount: 4000000, reason: '', nextPaymentDate: mesHoy + '-05T10:00:00.000-04:00' },
+  { id: 'sub-p3', status: 'authorized', externalReference: 'MiContainer Baulera A3-003', payerEmail: 'p3@prueba.test', amount: 2500000, reason: '', nextPaymentDate: mesHoy + '-20T10:00:00.000-04:00' },
+];
 subs.getChargeHistory = async (id) => (id === 'sub-a1007' ? [
   { period: '2026-08', date: '2026-08-05T10:00:00.000-03:00', amount: 291000, status: 'rejected' },
   { period: '2026-07', date: '2026-07-03T10:00:00.000-03:00', amount: 259875, status: 'rejected' },

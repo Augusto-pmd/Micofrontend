@@ -1,4 +1,4 @@
-import { armarCaja, missingFixed, mesAnterior, Expense } from '../../src/services/caja.service';
+import { armarCaja, missingFixed, mesAnterior, pendienteDelMes, Expense } from '../../src/services/caja.service';
 import { sumarMes, mesAR, rangoMes, MpPay } from '../../src/services/mpPayments.service';
 import { isOwner } from '../../src/middleware/requireOwner';
 
@@ -95,6 +95,24 @@ describe('cobros de Mercado Pago', () => {
   });
   it('informa las comisiones sin restarlas', () => {
     expect(sumarMes('2026-09', [pay({ fee_details: [{ amount: 6, fee_payer: 'collector' }, { amount: 9, fee_payer: 'payer' }] })], CTA)).toMatchObject({ cobros: 100, comisiones: 6 });
+  });
+});
+
+describe('lo que falta debitar en el mes en curso', () => {
+  const s = (amount: number, nextPaymentDate: string, status = 'authorized') => ({ status, amount, nextPaymentDate });
+  it('cuenta las autorizadas con próximo débito dentro del mes; las ya cobradas (próximo débito el mes que viene) no', () => {
+    const r = pendienteDelMes('2026-12', [s(100, '2026-12-05T10:00:00.000-04:00'), s(200, '2026-12-20T10:00:00.000-04:00'), s(300, '2027-01-01T10:00:00.000-04:00'), s(999, '2026-12-09T10:00:00.000-04:00', 'pending'), s(999, '2026-12-09T10:00:00.000-04:00', 'paused')]);
+    expect(r).toEqual({ suscripciones: 3, mensual: 600, faltan: { cantidad: 2, total: 300, proximo: '2026-12-05' } });
+  });
+  it('el mes se mide en hora argentina', () => {
+    expect(pendienteDelMes('2026-12', [s(100, '2027-01-01T02:00:00.000Z')]).faltan).toEqual({ cantidad: 1, total: 100, proximo: '2026-12-31' });
+  });
+  it('si Mercado Pago no informa la fecha de próximo débito, no estima', () => {
+    expect(pendienteDelMes('2026-12', [s(100, ''), s(200, '')])).toEqual({ suscripciones: 2, mensual: 300, faltan: null });
+    expect(pendienteDelMes('2026-12', [])).toEqual({ suscripciones: 0, mensual: 0, faltan: null });
+  });
+  it('todo cobrado: faltan cero', () => {
+    expect(pendienteDelMes('2026-12', [s(100, '2027-01-05T10:00:00.000-04:00')]).faltan).toEqual({ cantidad: 0, total: 0, proximo: null });
   });
 });
 
