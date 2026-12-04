@@ -34,6 +34,16 @@ describe('tarifa de cada mes', () => {
 });
 
 describe('deuda completa', () => {
+  it('pago pendiente cargado a mano: sin ningún pago registrado, arranca en el mes "debe desde"', () => {
+    const r = calcularDeuda(base({ sub: null, inicio: '2026-11', debeDesde: '2026-11', pagados: new Set(['2026-10']) }));
+    expect(r.estado).toBe('ok');
+    expect(r.meses.map((m) => [m.periodo, m.monto])).toEqual([['2026-11', 309000], ['2026-12', 322000]]);
+    expect(r.total).toBe(631000);
+    // sin "debe desde" y sin pagos, el sistema no inventa
+    expect(calcularDeuda(base({ sub: null, inicio: '2026-11', pagados: new Set(['2026-10']) })).estado).toBe('sin_datos');
+    // si hay un pago posterior registrado, manda el pago: debe desde el mes siguiente
+    expect(calcularDeuda(base({ sub: null, inicio: '2026-11', debeDesde: '2026-11', pagados: new Set(['2026-11']) })).meses.map((m) => m.periodo)).toEqual(['2026-12']);
+  });
   it('caso A1-007: julio pagado por link, agosto rechazado, después el débito quedó pausado', () => {
     const r = calcularDeuda(base({
       historial: [c('2026-07', 'rejected', 259875), c('2026-08', 'rejected', 291000)],

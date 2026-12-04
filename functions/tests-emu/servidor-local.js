@@ -65,6 +65,13 @@ const { db } = require('../lib/config/firebase.js');
   }
   // Baja en curso: el cliente se dio de baja y conserva la baulera hasta fin de mes.
   await db.collection('storageRooms').doc('A3-010').set({ bajaProgramada: '2026-12-31', bajaReservationId: '' }, { merge: true });
+  // Reventa a quien ya ocupaba (caso A1-010): liberada y vendida un minuto después a la misma
+  // persona; el link lleva 50 h sin pagarse. Al abrir Inventario debe pasar a pago pendiente, no a libre.
+  const { Timestamp } = require('firebase-admin/firestore');
+  const hace50 = Date.now() - 50 * 3600000;
+  await room('A1-010', { areaM2: 11.25, price: 322000, status: 'reserved', heldByReservationId: 'MC-REVENTA', holdIndefinido: true });
+  await db.collection('reservations').doc('MC-REVENTA').set({ id: 'MC-REVENTA', status: 'pending_payment', mpSubscriptionStatus: 'pending', storageRoomId: 'A1-010', bauleraCodigo: 'A1-010', paymentMode: 'plan', mpPlanId: 'emu-plan-reventa', m2: 11.25, monthly: 322000, customerName: 'Cliente Diez', customerEmail: 'diez@prueba.test', customerPhone: '1155550010', customerDni: '30101010', sucursalId: 'nordelta', createdAt: Timestamp.fromMillis(hace50), source: 'manual_admin' });
+  await db.collection('audit_log').add({ actor: 'prueba', via: 'admin', action: 'liberar_baulera', entity: 'storageRoom', entityId: 'A1-010', ts: Timestamp.fromMillis(hace50 - 60000), detail: { baulera: 'A1-010', ocupanteAnterior: 'Cliente Diez' } });
   // Pago pendiente: A0-011 bloqueada con alguien adentro (para marcarla a mano); A3-012 ya marcada
   // por una baja vencida; A3-020 marcada y con un link de suscripcion al que le quedan 4 horas.
   await room('A0-011', { floor: 'PB', areaM2: 9, price: 250000, status: 'blocked', blockReason: 'Ocupada, pendiente de regularizar el pago' });

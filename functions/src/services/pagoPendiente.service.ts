@@ -1,7 +1,7 @@
 import { FieldValue } from 'firebase-admin/firestore';
 import { db } from '../config/firebase';
 import { logAudit } from './audit.service';
-import { hoyAR } from './transfer.service';
+import { hoyAR, esMes } from './transfer.service';
 import { getOrCreateAlignedPlan } from './planCatalog.service';
 import { cancelPlan, cancelSubscription, getSubscriptionStatus, searchSubscriptionsCached, setPreapprovalExternalReference, invalidateSubsCache, invalidatePlansCache } from './mercadopago.service';
 import { matarPlanSeguro, venceLink, HORAS_LINK } from './vencimientoLinks.service';
@@ -36,40 +36,101 @@ export function diasHastaEl1(hoy: string): number {
 const rooms = () => db.collection('storageRooms');
 const codigoDe = (room: Record<string, unknown>) => String(room['space'] || room['name'] || '').trim();
 
+// "Debe desde": mes ('YYYY-MM') desde el que la persona no tiene pago. Devuelve el día 1 de ese mes.
+// Sin dato vale el mes en curso. No se aceptan meses futuros ni de hace más de dos años.
+export function diaDebeDesde(debeDesde: unknown, hoy: string): string {
+  const m = String(debeDesde || '').trim() || hoy.slice(0, 7);
+  const [y, mm] = hoy.split('-').map(Number);
+  const piso = new Date(Date.UTC(y - 2, mm - 1, 1)).toISOString().slice(0, 7);
+  if (!esMes(m) || m > hoy.slice(0, 7) || m < piso) throw new PagoPendienteError('invalido', 'El mes desde el que debe no es válido (ni futuro, ni de hace más de dos años).');
+  return `${m}-01`;
+}
+
+// Deja la baulera OCUPADA · PAGO PENDIENTE con su ocupante, dentro de una transacción que ya leyó
+// la baulera. La usan el marcado a mano y el tope de 48 h (reventa a quien ya la ocupaba).
+// El cliente es propio de esta baulera (misma convención que "completar datos del inquilino") y se
+// escribe sin merge: no deben quedar datos de un ocupante anterior.
+export function ocuparConPagoPendiente(tx: FirebaseFirestore.Transaction, roomRef: FirebaseFirestore.DocumentReference, room: Record<string, unknown>, d: { nombre: string; email?: string; telefono?: string; dni?: string }, desde: string, motivo: 'manual' | 'reventa_sin_pagar'): void {
+  const custId = `cust-manual-${roomRef.id}`;
+  const now = new Date().toISOString();
+  const nombre = d.nombre.trim();
+  tx.set(db.collection('customers').doc(custId), {
+    fullName: nombre, firstName: nombre.split(' ')[0], lastName: nombre.split(' ').slice(1).join(' '),
+    email: String(d.email || '').trim().toLowerCase() || null, phone: String(d.telefono || '').trim() || null, dni: String(d.dni || '').trim() || null,
+    bauleraCodigo: room['space'] || null, storageRoomId: roomRef.id, branchId: room['branchId'] || 'nordelta',
+    isActive: true, createdAt: now, updatedAt: now,
+  });
+  tx.update(roomRef, {
+    status: 'occupied', customerId: custId, currentTenant: nombre, contractNumber: null, reservationId: null,
+    heldUntil: null, heldByReservationId: null, holdIndefinido: null,
+    pagoPendiente: true, pagoPendienteDesde: desde, pagoPendienteMotivo: motivo,
+    blockReason: null, blockedUntil: null, assignedAt: now, updatedAt: now,
+  });
+}
+
 // Marca como OCUPADA · PAGO PENDIENTE una baulera que figura libre o bloqueada pero tiene a alguien
 // adentro. No toca Mercado Pago. Si en el medio alguien la vendió o reservó, no hace nada.
-export async function marcarPagoPendiente(roomId: string, d: { nombre?: string; email?: string; telefono?: string; dni?: string }, actor: string, hoy: string = hoyAR()): Promise<{ baulera: string }> {
+export async function marcarPagoPendiente(roomId: string, d: { nombre?: string; email?: string; telefono?: string; dni?: string; debeDesde?: string }, actor: string, hoy: string = hoyAR()): Promise<{ baulera: string }> {
   const nombre = String(d.nombre || '').trim();
   const email = String(d.email || '').trim().toLowerCase();
   if (nombre.length < 3) throw new PagoPendienteError('invalido', 'Falta el nombre de quien ocupa la baulera');
   if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw new PagoPendienteError('invalido', 'El email no es válido');
+  const desde = diaDebeDesde(d.debeDesde, hoy);
   const roomRef = rooms().doc(roomId);
-  const custId = `cust-manual-${roomId}`;
-  const now = new Date().toISOString();
   const antes = await db.runTransaction(async (tx) => {
     const s = await tx.get(roomRef);
     if (!s.exists) throw new PagoPendienteError('no_existe', 'Baulera no encontrada');
     const r = s.data() as Record<string, unknown>;
     if (r['heldByReservationId'] || r['status'] === 'reserved') throw new PagoPendienteError('estado', 'La baulera tiene una venta en curso. Dala de baja primero desde Ventas en curso.');
     if (r['status'] !== 'available' && r['status'] !== 'blocked') throw new PagoPendienteError('estado', 'La baulera ya figura ocupada.');
-    // Cliente propio de esta baulera (misma convención que "completar datos del inquilino").
-    // Sin merge: no deben quedar datos de un ocupante anterior.
-    tx.set(db.collection('customers').doc(custId), {
-      fullName: nombre, firstName: nombre.split(' ')[0], lastName: nombre.split(' ').slice(1).join(' '),
-      email: email || null, phone: String(d.telefono || '').trim() || null, dni: String(d.dni || '').trim() || null,
-      bauleraCodigo: r['space'] || null, storageRoomId: roomId, branchId: r['branchId'] || 'nordelta',
-      isActive: true, createdAt: now, updatedAt: now,
-    });
-    tx.update(roomRef, {
-      status: 'occupied', customerId: custId, currentTenant: nombre, contractNumber: null, reservationId: null,
-      pagoPendiente: true, pagoPendienteDesde: hoy, pagoPendienteMotivo: 'manual',
-      blockReason: null, blockedUntil: null, assignedAt: now, updatedAt: now,
-    });
+    ocuparConPagoPendiente(tx, roomRef, r, { nombre, email, telefono: d.telefono, dni: d.dni }, desde, 'manual');
     return r;
   });
   const baulera = codigoDe(antes);
-  await logAudit({ actor, via: 'admin', action: 'pago_pendiente_marcado', entity: 'storageRoom', entityId: roomId, branchId: String(antes['branchId'] || '') || undefined, detail: { baulera, ocupante: nombre, estadoAnterior: antes['status'], motivoBloqueo: antes['blockReason'] || null } });
+  await logAudit({ actor, via: 'admin', action: 'pago_pendiente_marcado', entity: 'storageRoom', entityId: roomId, branchId: String(antes['branchId'] || '') || undefined, detail: { baulera, ocupante: nombre, debeDesde: desde, estadoAnterior: antes['status'], motivoBloqueo: antes['blockReason'] || null } });
   return { baulera };
+}
+
+// Corrige desde qué mes debe una baulera que YA está con pago pendiente.
+export async function cambiarDebeDesde(roomId: string, debeDesde: unknown, actor: string, hoy: string = hoyAR()): Promise<{ baulera: string; desde: string }> {
+  if (!String(debeDesde || '').trim()) throw new PagoPendienteError('invalido', 'Falta el mes desde el que debe.');
+  const desde = diaDebeDesde(debeDesde, hoy);
+  const roomRef = rooms().doc(roomId);
+  const antes = await db.runTransaction(async (tx) => {
+    const s = await tx.get(roomRef);
+    if (!s.exists) throw new PagoPendienteError('no_existe', 'Baulera no encontrada');
+    const r = s.data() as Record<string, unknown>;
+    if (!r['pagoPendiente']) throw new PagoPendienteError('estado', 'La baulera no está con pago pendiente.');
+    tx.update(roomRef, { pagoPendienteDesde: desde, updatedAt: new Date().toISOString() });
+    return r;
+  });
+  const baulera = codigoDe(antes);
+  await logAudit({ actor, via: 'admin', action: 'pago_pendiente_desde_cambiado', entity: 'storageRoom', entityId: roomId, detail: { baulera, antes: antes['pagoPendienteDesde'] || null, ahora: desde } });
+  return { baulera, desde };
+}
+
+// ¿Es la misma persona? Compara nombres sin acentos ni mayúsculas: alcanzan dos palabras en común
+// (o todas, si el nombre tiene una sola). Es un criterio a propósito estricto: ante la duda, no.
+export function mismoNombre(a: unknown, b: unknown): boolean {
+  const palabras = (s: unknown) => String(s || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-z ]/g, ' ').split(/\s+/).filter((w) => w.length > 2);
+  const A = palabras(a); const B = new Set(palabras(b));
+  if (!A.length || !B.size) return false;
+  return A.filter((w) => B.has(w)).length >= Math.min(2, A.length, B.size);
+}
+
+// REVENTA A QUIEN YA OCUPABA (incidente A1-010 / A1-025, 04/12/2026). Antes de existir el link de
+// re-suscripción, el equipo hacía "Liberar baulera" y enseguida "Vender" a la MISMA persona. Si esa
+// venta no se paga, la persona sigue adentro: el tope de 48 h NO debe dejar la baulera disponible.
+// Se detecta por el rastro: una liberación de esa baulera hasta 48 h antes de la venta, cuyo
+// ocupante anterior tiene el mismo nombre que el comprador.
+export async function esReventaAlOcupante(roomId: string, venta: { customerName?: unknown; creadaMs: number }): Promise<boolean> {
+  if (!roomId || !String(venta.customerName || '').trim() || !(venta.creadaMs > 0)) return false;
+  const snap = await db.collection('audit_log').where('entityId', '==', roomId).where('action', '==', 'liberar_baulera').get();
+  return snap.docs.some((d) => {
+    const a = d.data() as { ts?: { toMillis?: () => number }; detail?: Record<string, unknown> };
+    const t = a.ts?.toMillis?.() || 0;
+    return t > 0 && t <= venta.creadaMs && venta.creadaMs - t <= HORAS_LINK * 3600_000 && mismoNombre(a.detail?.['ocupanteAnterior'], venta.customerName);
+  });
 }
 
 // Saca la marca "pago pendiente" (el cliente regularizó por otro medio). La baulera sigue ocupada.

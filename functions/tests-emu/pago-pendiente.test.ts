@@ -38,7 +38,7 @@ import { db } from '../src/config/firebase';
 import { adminReservationsRouter } from '../src/routes/admin/reservations';
 import { pagoPendienteRouter } from '../src/routes/admin/pagoPendiente';
 import { mpWebhookRouter } from '../src/routes/webhooks/mercadopago';
-import { diasHastaEl1, vencerResuscripciones } from '../src/services/pagoPendiente.service';
+import { diasHastaEl1, vencerResuscripciones, mismoNombre, diaDebeDesde } from '../src/services/pagoPendiente.service';
 import { vencerLinks, HORAS_LINK } from '../src/services/vencimientoLinks.service';
 import { registerTransfer, hoyAR } from '../src/services/transfer.service';
 
@@ -79,7 +79,7 @@ describe('marcar a mano una baulera que tiene a alguien adentro', () => {
     await poner({ status: 'blocked', blockReason: 'Ocupada, pendiente de regularizar el pago' });
     const res = await request(app).post('/p/r1/marcar').send({ nombre: 'Ana Prueba', email: 'ANA@test.com', telefono: '11 5555', dni: '30111222' });
     expect(res.status).toBe(200);
-    expect(await room()).toMatchObject({ status: 'occupied', currentTenant: 'Ana Prueba', customerId: 'cust-manual-r1', pagoPendiente: true, pagoPendienteDesde: hoyAR(), pagoPendienteMotivo: 'manual', blockReason: null });
+    expect(await room()).toMatchObject({ status: 'occupied', currentTenant: 'Ana Prueba', customerId: 'cust-manual-r1', pagoPendiente: true, pagoPendienteDesde: `${hoyAR().slice(0, 7)}-01`, pagoPendienteMotivo: 'manual', blockReason: null });
     expect((await db.collection('customers').doc('cust-manual-r1').get()).data()).toMatchObject({ fullName: 'Ana Prueba', email: 'ana@test.com', phone: '11 5555', dni: '30111222', bauleraCodigo: 'A0-011', storageRoomId: 'r1' });
     expect(await acciones()).toEqual(['pago_pendiente_marcado']);
   });
@@ -105,6 +105,35 @@ describe('marcar a mano una baulera que tiene a alguien adentro', () => {
     expect((await request(app).post('/p/r1/marcar').send({ nombre: 'Ana Prueba', email: 'ana@' })).status).toBe(400);
     expect((await request(app).post('/p/nada/marcar').send({ nombre: 'Ana Prueba' })).status).toBe(404);
     expect((await room())['status']).toBe('available');
+  });
+  const mesRel = (n: number) => { const [y, m] = hoyAR().split('-').map(Number); return new Date(Date.UTC(y, m - 1 + n, 1)).toISOString().slice(0, 7); };
+  it('con "debe desde": queda guardado y Deuda completa lista desde ese mes, sin débito ni transferencias', async () => {
+    await poner({});
+    // un mes anterior pagado con link de deuda (por este mismo ocupante, antes de quedar sin pago)
+    await db.collection('debts').doc('d1').set({ id: 'd1', bauleraCodigo: 'A0-011', periodo: mesRel(-2), tipo: 'mes_adeudado', monto: 1000, status: 'paid', sentAt: '2026-01-01T00:00:00.000Z', paidAt: '2026-01-02T00:00:00.000Z' });
+    expect((await request(app).post('/p/r1/marcar').send({ nombre: 'Ana Prueba', debeDesde: mesRel(-1) })).status).toBe(200);
+    expect(await room()).toMatchObject({ status: 'occupied', pagoPendiente: true, pagoPendienteDesde: `${mesRel(-1)}-01` });
+    const res = await request(app).get('/r/deuda-completa/r1');
+    expect(res.status).toBe(200);
+    expect(res.body.estado).toBe('ok');
+    expect(res.body.meses.map((x: { periodo: string }) => x.periodo)).toEqual([mesRel(-1), mesRel(0)]);
+  });
+  it('"debe desde" inválido o futuro → 400 y no marca', async () => {
+    await poner({});
+    expect((await request(app).post('/p/r1/marcar').send({ nombre: 'Ana Prueba', debeDesde: mesRel(1) })).status).toBe(400);
+    expect((await request(app).post('/p/r1/marcar').send({ nombre: 'Ana Prueba', debeDesde: 'noviembre' })).status).toBe(400);
+    expect((await room())['status']).toBe('available');
+  });
+  it('se puede corregir desde qué mes debe una baulera ya marcada', async () => {
+    await poner({});
+    await request(app).post('/p/r1/marcar').send({ nombre: 'Ana Prueba' });
+    expect((await request(app).post('/p/r1/desde').send({ debeDesde: mesRel(-3) })).status).toBe(200);
+    expect(await room()).toMatchObject({ pagoPendiente: true, pagoPendienteDesde: `${mesRel(-3)}-01`, currentTenant: 'Ana Prueba' });
+    expect((await request(app).post('/p/r1/desde').send({ debeDesde: mesRel(2) })).status).toBe(400);
+    expect((await request(app).post('/p/r1/desde').send({})).status).toBe(400);
+    await request(app).post('/p/r1/al-dia').send({ nota: 'pagó' });
+    expect((await request(app).post('/p/r1/desde').send({ debeDesde: mesRel(-1) })).status).toBe(409);
+    expect(await acciones()).toEqual(['pago_pendiente_desde_cambiado', 'pago_pendiente_marcado', 'pago_pendiente_resuelto']);
   });
   it('"marcar al día" saca la marca y la baulera sigue ocupada; sin marca → 409', async () => {
     await poner({ status: 'occupied', currentTenant: 'Ana Prueba', pagoPendiente: true, pagoPendienteDesde: '2026-12-01', pagoPendienteMotivo: 'manual' });
@@ -292,6 +321,20 @@ describe('otros cruces', () => {
     expect(await room()).toMatchObject({ pagoPendiente: true, paymentMethod: 'transferencia' });
     await registerTransfer({ roomId: 'r1', amount: 100, paidOn: hoyAR(), periods: [mes], actor: 'am@test.com', markRoom: true });
     expect(await room()).toMatchObject({ status: 'occupied', pagoPendiente: null, pagoPendienteDesde: null, paymentMethod: 'transferencia' });
+  });
+  it('misma persona: dos palabras del nombre en común, sin acentos ni mayúsculas', () => {
+    expect(mismoNombre('Ana María Prueba', 'ANA MARIA PRUEBA')).toBe(true);
+    expect(mismoNombre('Prueba, Ana María', 'Ana Prueba')).toBe(true);
+    expect(mismoNombre('Ana Prueba', 'Ana Otra')).toBe(false);
+    expect(mismoNombre('Ana Prueba', 'Juan Prueba')).toBe(false);
+    expect(mismoNombre('', 'Ana Prueba')).toBe(false);
+    expect(mismoNombre('Prueba', 'Prueba')).toBe(true);
+  });
+  it('"debe desde": día 1 del mes; sin dato, el mes en curso', () => {
+    expect(diaDebeDesde('2026-11', '2026-12-04')).toBe('2026-11-01');
+    expect(diaDebeDesde(undefined, '2026-12-04')).toBe('2026-12-01');
+    expect(() => diaDebeDesde('2027-01', '2026-12-04')).toThrow();
+    expect(() => diaDebeDesde('2024-11', '2026-12-04')).toThrow();
   });
   it('días gratis hasta el próximo 1°', () => {
     expect(diasHastaEl1('2026-12-02')).toBe(30);

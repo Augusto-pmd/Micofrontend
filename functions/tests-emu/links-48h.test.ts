@@ -32,7 +32,7 @@ async function venta(horas: number, x: Record<string, unknown> = {}, r: Record<s
 
 beforeEach(async () => {
   subs = []; planes = []; llamadas.length = 0; fallaPlan = false;
-  for (const c of ['storageRooms', 'reservations', 'audit_log']) { const s = await db.collection(c).get(); await Promise.all(s.docs.map((d) => d.ref.delete())); }
+  for (const c of ['storageRooms', 'reservations', 'audit_log', 'customers']) { const s = await db.collection(c).get(); await Promise.all(s.docs.map((d) => d.ref.delete())); }
 });
 
 describe('links de venta: tope de 48 horas', () => {
@@ -91,6 +91,36 @@ describe('links de venta: tope de 48 horas', () => {
     await venta(60, {}, { heldByReservationId: 'MC-2' });
     expect(await vencerLinks(AHORA, true)).toEqual(['A1-010']);
     expect(await room()).toMatchObject({ status: 'reserved', heldByReservationId: 'MC-2' });
+  });
+  // Rastro de "Liberar baulera" hecho `minAntes` minutos antes de una venta creada hace `horasVenta` horas.
+  const liberada = (minAntes: number, ocupante: string, horasVenta: number) => db.collection('audit_log').add({
+    action: 'liberar_baulera', entity: 'storageRoom', entityId: 'r1', ts: Timestamp.fromMillis(AHORA - horasVenta * 3600_000 - minAntes * 60_000), detail: { baulera: 'A1-010', ocupanteAnterior: ocupante },
+  });
+  it('venta a quien YA ocupaba la baulera (liberar + revender): al vencer NO queda disponible, pasa a pago pendiente', async () => {
+    await venta(700, { customerName: 'Ana María Prueba', customerEmail: 'ANA@test.com', customerPhone: '11 5555', customerDni: '30111222' });
+    await liberada(1, 'Ana Maria PRUEBA', 700);
+    expect(await vencerLinks(AHORA, true)).toEqual(['A1-010']);
+    expect(llamadas).toEqual(['plan:plan-1']); // el link se mata igual
+    expect(await res()).toMatchObject({ status: 'cancelled', cancelledBy: 'sistema (48 h sin pagar)' });
+    const desde = new Date(AHORA - 700 * 3600_000 - 3 * 3600_000).toISOString().slice(0, 7) + '-01';
+    expect(await room()).toMatchObject({ status: 'occupied', currentTenant: 'Ana María Prueba', customerId: 'cust-manual-r1', pagoPendiente: true, pagoPendienteDesde: desde, pagoPendienteMotivo: 'reventa_sin_pagar', heldByReservationId: null, holdIndefinido: null });
+    expect((await db.collection('customers').doc('cust-manual-r1').get()).data()).toMatchObject({ fullName: 'Ana María Prueba', email: 'ana@test.com', phone: '11 5555', dni: '30111222', bauleraCodigo: 'A1-010', storageRoomId: 'r1' });
+    const aud = (await db.collection('audit_log').get()).docs.map((d) => d.data()).find((a) => a['action'] === 'link_vencido_48h');
+    expect(String((aud?.['detail'] as Record<string, unknown>)['quedo'])).toContain('pago pendiente');
+    expect(await vencerLinks(AHORA, true)).toEqual([]); // repetir no hace nada
+  });
+  it('liberada y vendida a OTRA persona: al vencer se libera como siempre', async () => {
+    await venta(60, { customerName: 'Juan Carlos Otro' });
+    await liberada(1, 'Ana María Prueba', 60);
+    expect(await vencerLinks(AHORA, true)).toEqual(['A1-010']);
+    expect(await room()).toMatchObject({ status: 'available', heldByReservationId: null });
+    expect((await room())['pagoPendiente']).toBeUndefined();
+  });
+  it('la misma persona, pero la baulera se había liberado días antes de la venta: se libera', async () => {
+    await venta(60, { customerName: 'Ana María Prueba' });
+    await liberada(60 * 72, 'Ana María Prueba', 60);
+    expect(await vencerLinks(AHORA, true)).toEqual(['A1-010']);
+    expect((await room())['status']).toBe('available');
   });
   it('la fecha de vencimiento es la creación más 48 h', () => {
     expect(HORAS_LINK).toBe(48);

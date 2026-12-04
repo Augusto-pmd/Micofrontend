@@ -1053,7 +1053,10 @@ adminReservationsRouter.get('/deuda-completa/:roomId', requireAuth, async (req, 
     const est = deudas.get(code.trim().toUpperCase());
     const pagados = new Set<string>([...(est ? est.pagadas : []), ...(transferidos.get(canon(code)) || [])]);
     // Pago por adelantado (pago único): los meses que cubrió están pagos.
-    const inicioIso = String(reserva?.startDate || cust?.['startDate'] || room['assignedAt'] || sub?.dateCreated || '');
+    // Pago pendiente cargado a mano (o por reventa sin pagar): el ocupante no nació con el marcado.
+    // Vale el mes "debe desde" que se cargó; si no, el día del marcado tapaba los pagos anteriores.
+    const debeDesde = room['pagoPendiente'] && room['pagoPendienteMotivo'] !== 'baja_vencida' && /^\d{4}-\d{2}/.test(String(room['pagoPendienteDesde'] || '')) ? String(room['pagoPendienteDesde']).slice(0, 7) : undefined;
+    const inicioIso = String(reserva?.startDate || cust?.['startDate'] || debeDesde || room['assignedAt'] || sub?.dateCreated || '');
     if (reserva?.paymentMode === 'onetime' && /^\d{4}-\d{2}/.test(String(reserva.startDate || ''))) {
       mesesDesde(String(reserva.startDate).slice(0, 7), Math.min(24, Number(reserva.paidMonths) || Number(reserva.duration) || 0)).forEach((p) => pagados.add(p));
     }
@@ -1064,7 +1067,7 @@ adminReservationsRouter.get('/deuda-completa/:roomId', requireAuth, async (req, 
       precioEspecial: (room['priceOverride'] !== undefined && room['priceOverride'] !== null) || room['lockPrice'] === true,
       sub: sub ? { status: sub.status } : null, historial, pagados,
       linkPendiente: pend ? { periodos: pend.periodos && pend.periodos.length ? pend.periodos : [pend.periodo], sentAt: String(pend.sentAt) } : null,
-      tablas, inicio: /^\d{4}-\d{2}/.test(inicioIso) ? inicioIso.slice(0, 7) : undefined,
+      tablas, inicio: /^\d{4}-\d{2}/.test(inicioIso) ? inicioIso.slice(0, 7) : undefined, debeDesde,
     });
     res.json({
       baulera: code, m2: Number(room['areaM2']) || 0, email: emailInq || null,

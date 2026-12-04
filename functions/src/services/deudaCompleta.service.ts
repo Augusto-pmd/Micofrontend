@@ -72,6 +72,7 @@ export interface EntradaDeuda {
   linkPendiente: { periodos: string[]; sentAt: string } | null;
   tablas: TablaTarifas[];
   inicio?: string;                               // 'YYYY-MM' en que este inquilino empezó: lo anterior no es suyo
+  debeDesde?: string;                            // 'YYYY-MM' cargado a mano (pago pendiente): vale si no hay ningún pago de dónde deducirlo
 }
 export interface ResultadoDeuda { estado: 'ok' | 'sin_datos'; meses: MesDeuda[]; total: number; avisos: string[]; ultimoPago: string | null }
 
@@ -97,7 +98,7 @@ export function calcularDeuda(e: EntradaDeuda): ResultadoDeuda {
   const conocidos = [...aprobados, ...pagados].filter((p) => p <= mesHoy).sort();
   const ultimoPago = conocidos.length ? conocidos[conocidos.length - 1] : null;
   const intentos = historial.map((c) => c.period).sort();
-  let desde = ultimoPago ? sumarMes(ultimoPago, 1) : intentos[0] || '';
+  let desde = ultimoPago ? sumarMes(ultimoPago, 1) : intentos[0] || e.debeDesde || '';
   if (!desde) {
     return { estado: 'sin_datos', meses: [], total: 0, ultimoPago: null, avisos: ['No hay cobros de Mercado Pago ni transferencias registradas para esta baulera: el sistema no tiene de dónde saber qué meses pagó.'] };
   }

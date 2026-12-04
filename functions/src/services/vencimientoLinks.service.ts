@@ -14,6 +14,8 @@ import { cancelPlan, cancelSubscription, expirePreference, getSubscriptionStatus
 //    venta es una doble venta). Se reintenta en la pasada siguiente.
 //  - Si ya hay una suscripción hecha con ese link, el cliente está pagando: no se toca y queda avisado.
 //  - No alcanza a los links de DEUDA ni a los recobros de clientes que ya alquilan.
+//  - Si la venta era a quien YA ocupaba la baulera (liberar + revender a la misma persona), la
+//    baulera NO queda disponible: pasa a ocupada con pago pendiente (incidente A1-010, 04/12/2026).
 export const HORAS_LINK = 48;
 export const venceLink = (creadaMs: number): string => new Date(creadaMs + HORAS_LINK * 3600_000).toISOString();
 
@@ -76,24 +78,35 @@ export async function vencerLinks(ahora: number = Date.now(), forzar = false): P
         }
         continue;
       }
+      // Si no se puede saber si era una reventa a quien ya ocupaba, no se vence ahora: se reintenta.
+      const creadaMs = (r['createdAt'] as { toMillis?: () => number } | undefined)?.toMillis?.() || 0;
+      const pp = await import('./pagoPendiente.service');
+      const reventa = r['storageRoomId'] ? await pp.esReventaAlOcupante(String(r['storageRoomId']), { customerName: r['customerName'], creadaMs }) : false;
       const linkMuerto = await matarLink(r);
       // Solo se cancela si SIGUE pendiente (el cliente pudo haber pagado mientras tanto).
       const cancelada = await db.runTransaction(async (tx) => {
         const s = await tx.get(d.ref);
-        if (!s.exists || (s.data() as Record<string, unknown>)['status'] !== 'pending_payment') return false;
+        if (!s.exists || (s.data() as Record<string, unknown>)['status'] !== 'pending_payment') return '';
         // (En una transacción de Firestore todas las lecturas van antes que las escrituras.)
         const roomRef = r['storageRoomId'] ? db.collection('storageRooms').doc(String(r['storageRoomId'])) : null;
         const room = roomRef ? (await tx.get(roomRef)).data() as Record<string, unknown> | undefined : undefined;
         tx.update(d.ref, { status: 'cancelled', mpSubscriptionStatus: 'cancelled', cancelledAt: Timestamp.fromMillis(ahora), cancelledBy: `sistema (${HORAS_LINK} h sin pagar)`, bajaGestionada: true });
         // La baulera se suelta solo si sigue tomada por ESTA venta.
         if (roomRef && room && room['status'] === 'reserved' && room['heldByReservationId'] === d.id) {
+          if (reventa) {
+            // Debe desde el mes en que se le hizo la venta que nunca pagó.
+            const desde = `${new Date(creadaMs - 3 * 3600_000).toISOString().slice(0, 7)}-01`;
+            pp.ocuparConPagoPendiente(tx, roomRef, room, { nombre: String(r['customerName']), email: String(r['customerEmail'] || ''), telefono: String(r['customerPhone'] || ''), dni: String(r['customerDni'] || '') }, desde, 'reventa_sin_pagar');
+            return 'pago_pendiente';
+          }
           tx.update(roomRef, { status: 'available', heldUntil: null, heldByReservationId: null, holdIndefinido: null, updatedAt: new Date(ahora).toISOString() });
+          return 'disponible';
         }
-        return true;
+        return 'sin_cambio';
       });
       if (!cancelada) continue;
       vencidos.push(baulera || d.id);
-      await logAudit({ actor: 'sistema', via: 'sistema', action: 'link_vencido_48h', entity: 'reservation', entityId: d.id, branchId: String(r['sucursalId'] || '') || undefined, detail: { baulera, cliente: r['customerName'] || r['customerEmail'] || '', linkMuerto, horas: HORAS_LINK } });
+      await logAudit({ actor: 'sistema', via: 'sistema', action: 'link_vencido_48h', entity: 'reservation', entityId: d.id, branchId: String(r['sucursalId'] || '') || undefined, detail: { baulera, cliente: r['customerName'] || r['customerEmail'] || '', linkMuerto, horas: HORAS_LINK, ...(cancelada === 'pago_pendiente' ? { quedo: 'ocupada con pago pendiente: la venta era a quien ya ocupaba la baulera' } : {}) } });
     } catch (e) {
       console.error(`[links-48h] no se pudo vencer ${d.id} (${baulera}); la baulera sigue tomada y se reintenta:`, e);
     }
