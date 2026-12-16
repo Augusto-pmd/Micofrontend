@@ -7,7 +7,7 @@ import { verifyMpWebhookSignature } from '../../utils/hmac';
 import { assignRoomForReservation } from '../../services/assignment.service';
 import { logAudit } from '../../services/audit.service';
 import { sendActivationEmail } from '../../services/customerAuth.service';
-import { getPaymentDetail, getSubscriptionStatus, getPreapprovalDetail, setPreapprovalExternalReference, invalidateSubsCache, MpPaymentDetail } from '../../services/mercadopago.service';
+import { getPaymentDetail, getSubscriptionStatus, getPreapprovalDetail, setPreapprovalExternalReference, invalidateSubsCache, getAuthorizedPayment, MpPaymentDetail, MpAuthorizedPayment } from '../../services/mercadopago.service';
 import { markDebtPaid, getDebt } from '../../services/debts.service';
 import { invalidateRechazadosCache } from '../admin/pricing';
 import { programarBaja } from '../../services/bajas.service';
@@ -52,9 +52,56 @@ mpWebhookRouter.post('/', async (req: Request, res: Response) => {
   }
 });
 
+// AVISO DE COBRO DE SUSCRIPCIÓN (16/12/2026). El mismo cobro llega además como aviso `payment`, que
+// es el que activa bauleras y manda correos. Este es solo un RESPALDO: deja registrado el cobro si
+// el otro aviso no lo hizo. Nunca activa, asigna ni avisa nada. Antes respondía siempre error
+// porque buscaba el id de la "factura" como si fuera un pago.
+async function registrarCobroDeSuscripcion(aviso: MpAuthorizedPayment): Promise<void> {
+  if (!aviso.paymentId) return; // cobro programado, todavía sin pago
+  const previos = (await db.collection('payments').where('mpPaymentId', '==', aviso.paymentId).limit(5).get()).docs.map((d) => d.data() as Record<string, unknown>);
+  if (previos.some((p) => p['status'] === aviso.paymentStatus)) return; // ya registrado
+
+  let paid = await getPaymentDetail(aviso.paymentId);
+  if (!paid) { await new Promise((r) => setTimeout(r, 600)); paid = await getPaymentDetail(aviso.paymentId); }
+  if (!paid) throw new Error(`[mp-webhook] sin detalle del pago ${aviso.paymentId} — retry vía 500`);
+
+  let reservation = aviso.preapprovalId ? await getReservationByMpPreapprovalId(aviso.preapprovalId) : null;
+  if (!reservation) {
+    const ref = (paid.externalReference || '').trim();
+    if (/^MC-/i.test(ref)) reservation = await getReservation(ref);
+    else if (!/^(DEUDA|GAP|ONETIME)\b/i.test(ref)) { const m = ref.match(/[A-Za-z]\d+-?\d+/); if (m) reservation = await getReservationByBauleraCodigo(m[0]); }
+  }
+  // Una venta todavía sin pagar la resuelve el aviso `payment` (que además la activa).
+  if (!reservation || reservation.status === 'pending_payment') {
+    console.log(`[mp-webhook] aviso de cobro ${aviso.paymentId}: ${reservation ? 'venta pendiente, la resuelve el aviso de pago' : 'sin venta en el sistema'}`);
+    return;
+  }
+
+  const period = (paid.date || new Date().toISOString()).slice(0, 7);
+  await createPayment({
+    id: `${aviso.paymentId}-${period}`,
+    reservationId: reservation.id,
+    userUid: reservation.userUid,
+    mpPreapprovalId: reservation.mpPreapprovalId || aviso.preapprovalId,
+    mpPaymentId: aviso.paymentId,
+    type: (previos[0]?.['type'] as 'initial' | 'recurring_payment' | undefined) || 'recurring_payment',
+    amount: paid.amount > 0 ? paid.amount : reservation.monthly,
+    currency: 'ARS',
+    status: (paid.status || aviso.paymentStatus || 'approved') as PaymentStatus,
+    period,
+  });
+  console.log(`[mp-webhook] cobro ${aviso.paymentId} registrado por el aviso de respaldo (reserva ${reservation.id}, ${period}, ${paid.status})`);
+}
+
 async function processWebhook(body: Record<string, unknown>): Promise<void> {
   const type = body.type as string;
   const data = body.data as Record<string, unknown> | undefined;
+
+  if (type === 'subscription_authorized_payment' && data?.id) {
+    const aviso = await getAuthorizedPayment(String(data.id));
+    if (aviso) { await registrarCobroDeSuscripcion(aviso); return; }
+    // No es un cobro de suscripción (404): sigue por el camino de siempre.
+  }
 
   if (PAYMENT_APPROVED_TYPES.includes(type)) {
     const eventId = data?.id as string | undefined; // en los cobros MP manda el id del PAGO, no del preapproval

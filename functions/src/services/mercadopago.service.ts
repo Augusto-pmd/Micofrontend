@@ -306,6 +306,27 @@ export async function getLastChargeAttempt(preapprovalId: string): Promise<MpCha
   } catch { return null; }
 }
 
+// UN cobro de suscripción (authorized_payment, la "factura" de MP). El aviso de webhook
+// `subscription_authorized_payment` trae ESTE id, no el del pago: el pago viene adentro.
+// null = no existe un cobro de suscripción con ese id (404). Cualquier otra falla tira error,
+// para que MP reintente el aviso.
+export interface MpAuthorizedPayment { preapprovalId: string; paymentId: string; paymentStatus: string; }
+export async function getAuthorizedPayment(id: string): Promise<MpAuthorizedPayment | null> {
+  const accessToken = process.env.MP_ACCESS_TOKEN;
+  if (!accessToken) return null;
+  const res = await fetchWithTimeout(`${MP_API_BASE}/authorized_payments/${encodeURIComponent(id)}`, {
+    headers: { 'Authorization': `Bearer ${accessToken}` },
+  });
+  if (res.status === 404) return null;
+  if (!res.ok) throw new Error(`MP authorized_payment ${res.status}`);
+  const d = await res.json() as { preapproval_id?: string; payment?: { id?: string | number; status?: string } };
+  return {
+    preapprovalId: String(d.preapproval_id || ''),
+    paymentId: d.payment?.id ? String(d.payment.id) : '',
+    paymentStatus: String(d.payment?.status || ''),
+  };
+}
+
 // ¿El período 'YYYY-MM' de esta suscripción tiene un PAGO APROBADO en MP? Fuente: /v1/payments
 // (los pagos REALES), no el invoice de authorized_payments — tras un rechazo con reintento
 // exitoso, el invoice puede seguir mostrando el intento rechazado (caso A1-029, 13/08: el débito
