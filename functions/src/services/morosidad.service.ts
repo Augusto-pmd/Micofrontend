@@ -1,0 +1,423 @@
+import { db } from '../config/firebase';
+import { canon, codeOf, codigoDeRef } from '../utils/bauleraCode';
+import { MpPay, MpCuenta, mesAR, buscarCreados, miCuenta } from './mpPayments.service';
+
+// ESTUDIO DE MOROSIDAD (16/12/2026, pedido Augusto). SOLO LECTURA: no escribe nada.
+//
+// Fuente: los intentos de débito de las suscripciones, leídos DIRECTO de Mercado Pago (aprobados y
+// rechazados, con su fecha real). No se usa la colección `payments`: cubre solo las ventas hechas
+// por el sistema y su fecha se pisa cuando Mercado Pago vuelve a avisar al liberar la plata.
+//
+// Cómo se mide:
+//  - CUOTA: el mes de una baulera que Mercado Pago intentó debitar. Los reintentos de un mismo mes
+//    son la misma cuota; una cuota nueva empieza cuando la anterior ya se pagó o pasaron más de
+//    DIAS_MISMA_CUOTA días desde el primer intento.
+//  - Pagó al primer intento / pagó con atraso (días entre el primer intento y el pago) / sin pagar.
+//  - También pagan una cuota: un link de deuda pagado (tipo mes_adeudado) y una transferencia cargada.
+//  - Las bauleras «ocupada · pago pendiente» suman los meses que deben aunque Mercado Pago ya no
+//    intente cobrarlos (si no, los peores casos no se verían).
+//  - Lo impago se separa en: en reintento (Mercado Pago todavía reintenta), en mora (el cliente
+//    sigue adentro) e incobrable ESTIMADO (el cliente ya se fue, o pasaron DIAS_INCOBRABLE días).
+//  - Una suscripción que nunca cobró nada y cuyo titular no ocupa hoy es una venta que no se
+//    concretó: no es mora y se informa aparte.
+// Qué NO ve: pagos de deuda hechos por fuera del sistema (efectivo, un link armado a mano).
+export const DIAS_MISMA_CUOTA = 20;
+export const DIAS_REINTENTO = 12;
+export const DIAS_INCOBRABLE = 90;
+
+export interface MpPago extends MpPay {
+  date_created?: string | null;
+  status_detail?: string | null;
+  description?: string | null;
+  external_reference?: string | null;
+  payer?: { id?: string | number; email?: string | null } | null;
+  metadata?: Record<string, unknown> | null;
+  point_of_interaction?: { type?: string; transaction_data?: { subscription_id?: string | null } | null } | null;
+}
+
+export type Vinculo = 'baulera' | 'suscripcion' | 'pagador' | 'ninguno';
+export interface Intento {
+  id: string; fecha: string; aprobado: string | null;
+  estado: 'aprobado' | 'rechazado' | 'pendiente';
+  motivo: string; monto: number; email: string; pagador: string; baulera: string; subId: string;
+}
+export type EstadoCuota = 'primer_intento' | 'con_atraso' | 'en_reintento' | 'en_mora' | 'incobrable';
+export interface Cuota {
+  clave: string; vinculo: Vinculo;
+  mes: string; vence: string; monto: number;
+  intentos: number; rechazos: number;
+  pagada: string | null; via: 'debito' | 'link' | 'transferencia' | null;
+  motivo: string; email: string; baulera: string; subIds: string[];
+  sinDebito: boolean;
+}
+
+export interface DeudaEst { id: string; tipo: string; status: string; bauleraCodigo: string; reservationId: string; email: string; periodo: string; periodos: string[]; paidAt: string | null }
+export interface TransferEst { bauleraCodigo: string; periods: string[]; paidOn: string }
+export interface ReservaEst { id: string; status: string; mpPreapprovalId: string; bauleraCodigo: string; customerName: string; customerEmail: string }
+export interface RoomEst {
+  id: string; space: string; status: string; price: number | string; priceOverride?: number | string | null;
+  tenantEmail: string; currentTenant: string; reservationId: string; assignedAt: string;
+  pagoPendiente?: boolean; pagoPendienteDesde?: string | null;
+}
+export interface EntradaEstudio {
+  hoy: string; meses: string[]; mesesConError: string[];
+  pagos: MpPago[]; cuenta: MpCuenta;
+  deudas: DeudaEst[]; transferencias: TransferEst[]; reservas: ReservaEst[]; rooms: RoomEst[];
+}
+
+export interface MesEstudio {
+  mes: string; parcial: boolean; error: boolean;
+  cuotas: number; monto: number;
+  primerIntento: number; atrasoMismoMes: number; atrasoMesSiguiente: number; atrasoDespues: number;
+  sinPagar: number; enReintento: number; enMora: number; incobrable: number;
+  montoSinPagar: number; montoIncobrable: number;
+  pctNoATermino: number | null; pctSinCobrar: number | null; demoraMediana: number | null;
+}
+export interface CasoAbierto {
+  baulera: string; cliente: string; mes: string; monto: number; dias: number;
+  estado: 'en_reintento' | 'en_mora' | 'incobrable'; motivo: string; intentos: number; sinDebito: boolean; sigueAdentro: boolean | null;
+}
+export interface Estudio {
+  hoy: string; desde: string; hasta: string;
+  criterio: { diasReintento: number; diasIncobrable: number; diasMismaCuota: number };
+  ocupacion: { ocupadas: number; habilitadas: number; bloqueadas: number; total: number; pct: number | null; pctSobreTotal: number | null; pagoPendiente: number };
+  totales: {
+    meses: number; cuotas: number; monto: number; primerIntento: number; conAtraso: number; porLink: number; porTransferencia: number;
+    sinPagar: number; montoSinPagar: number; incobrable: number; montoIncobrable: number;
+    pctNoATermino: number | null; pctRecuperado: number | null; pctSinCobrar: number | null; pctMontoSinCobrar: number | null; pctMontoIncobrable: number | null;
+  };
+  meses: MesEstudio[];
+  demoras: { casos: number; mediana: number | null; promedio: number | null; tramos: Array<{ tramo: string; n: number }> };
+  motivos: Array<{ motivo: string; n: number }>;
+  abierta: { cantidad: number; total: number; enReintento: number; enMora: number; incobrable: number; tramos: Array<{ tramo: string; n: number; monto: number }>; casos: CasoAbierto[] };
+  reincidencia: { clientes: number; conAtraso: number; reincidentes: number; pctDeLosAtrasos: number | null };
+  calidad: {
+    pagosLeidos: number; debitos: number; vinculo: Record<Vinculo, number>;
+    cuotasSinDebito: number; altasNoConcretadas: number; mesesConError: string[]; cuenta: MpCuenta;
+  };
+}
+
+const DEBITO_TYPES = new Set(['recurring_payment', 'subscription_payment']);
+const PAGADOS = new Set(['approved', 'refunded', 'in_mediation']);
+const EN_CURSO = new Set(['pending', 'in_process', 'authorized']);
+const MOTIVOS: Record<string, string> = {
+  cc_rejected_insufficient_amount: 'Fondos insuficientes',
+  cc_rejected_high_risk: 'Rechazado por prevención de fraude',
+  cc_rejected_call_for_authorize: 'La tarjeta pide autorizar el pago',
+  cc_rejected_card_disabled: 'Tarjeta inhabilitada',
+  cc_rejected_bad_filled_security_code: 'Código de seguridad inválido',
+  cc_rejected_bad_filled_date: 'Tarjeta vencida o fecha inválida',
+  cc_rejected_bad_filled_card_number: 'Número de tarjeta inválido',
+  cc_rejected_bad_filled_other: 'Datos de la tarjeta inválidos',
+  cc_rejected_max_attempts: 'Demasiados intentos',
+  cc_rejected_blacklist: 'Tarjeta bloqueada',
+  cc_rejected_card_error: 'Error de la tarjeta',
+  cc_rejected_duplicated_payment: 'Pago duplicado',
+  cc_rejected_other_reason: 'Rechazo del banco sin detalle',
+  cc_amount_rate_limit_exceeded: 'Supera el límite de la tarjeta',
+  rejected_by_bank: 'Rechazo del banco',
+  rejected_insufficient_data: 'Faltan datos del medio de pago',
+  rejected_other_reason: 'Rechazo sin detalle',
+  insufficient_amount: 'Fondos insuficientes',
+  contracargo: 'Contracargo (el cliente desconoció el pago)',
+  sin_debito: 'Sin débito: la suscripción ya no está activa',
+};
+const motivoLlano = (m: string): string => MOTIVOS[m] || (m ? m.replace(/^cc_rejected_/, '').replace(/_/g, ' ') : 'Sin detalle');
+
+const r1 = (n: number) => Math.round(n * 10) / 10;
+const r2 = (n: number) => Math.round(n * 100) / 100;
+const pct = (a: number, b: number): number | null => (b > 0 ? r1((a / b) * 100) : null);
+const diaAR = (iso: string): string => { const t = Date.parse(iso); return Number.isFinite(t) ? new Date(t - 3 * 3600_000).toISOString().slice(0, 10) : ''; };
+const diasEntre = (desdeIso: string, hastaIso: string): number => Math.round((Date.parse(`${diaAR(hastaIso)}T00:00:00Z`) - Date.parse(`${diaAR(desdeIso)}T00:00:00Z`)) / 86400_000);
+const mediana = (l: number[]): number | null => { if (!l.length) return null; const s = [...l].sort((a, b) => a - b); const m = Math.floor(s.length / 2); return s.length % 2 ? s[m] : r1((s[m - 1] + s[m]) / 2); };
+const sigMes = (m: string, n = 1): string => { const [y, mm] = m.split('-').map(Number); return new Date(Date.UTC(y, mm - 1 + n, 1)).toISOString().slice(0, 7); };
+const minus = (s: unknown): string => String(s || '').trim().toLowerCase();
+const mediodia = (dia: string): string => `${dia}T12:00:00.000-03:00`;
+
+// PURO: de un pago de Mercado Pago a un intento de débito. null = no es un débito de suscripción
+// cobrado por esta cuenta (links de pago, transferencias, pagos hechos por la cuenta).
+export function aIntento(p: MpPago, cuentaId: string): Intento | null {
+  const collector = String(p.collector_id ?? p.collector?.id ?? '');
+  if (collector && collector !== cuentaId) return null;
+  const poi = p.point_of_interaction || {};
+  const subId = String(poi.transaction_data?.subscription_id || (p.metadata || {})['preapproval_id'] || '');
+  const esDebito = DEBITO_TYPES.has(String(p.operation_type)) || String(poi.type || '').toUpperCase() === 'SUBSCRIPTIONS';
+  if (!esDebito) return null;
+  const fecha = String(p.date_created || p.date_approved || '');
+  if (!diaAR(fecha)) return null;
+  const st = String(p.status);
+  const estado: Intento['estado'] = PAGADOS.has(st) ? 'aprobado' : EN_CURSO.has(st) ? 'pendiente' : 'rechazado';
+  return {
+    id: String(p.id), fecha, aprobado: estado === 'aprobado' ? String(p.date_approved || fecha) : null, estado,
+    motivo: st === 'charged_back' ? 'contracargo' : estado === 'rechazado' ? String(p.status_detail || st) : '',
+    monto: Number(p.transaction_amount) || 0,
+    email: minus(p.payer?.email), pagador: String(p.payer?.id || ''),
+    baulera: codigoDeRef(String(p.external_reference || '')) || codeOf(String(p.description || '')),
+    subId,
+  };
+}
+
+// PURO: agrupa los intentos en cuotas (ver el criterio arriba).
+export function armarCuotas(intentos: Intento[]): Cuota[] {
+  // Una misma suscripción puede traer la baulera solo en algunos pagos: se completa con los otros.
+  const codigoDeSub = new Map<string, string>();
+  for (const i of intentos) if (i.subId && i.baulera && !codigoDeSub.has(i.subId)) codigoDeSub.set(i.subId, i.baulera);
+  const grupos = new Map<string, { vinculo: Vinculo; baulera: string; lista: Intento[] }>();
+  for (const i of intentos) {
+    const baulera = i.baulera || codigoDeSub.get(i.subId) || '';
+    const [clave, vinculo]: [string, Vinculo] = baulera ? [`b:${baulera}`, 'baulera'] : i.subId ? [`s:${i.subId}`, 'suscripcion'] : i.pagador ? [`p:${i.pagador}`, 'pagador'] : [`x:${i.id}`, 'ninguno'];
+    const g = grupos.get(clave) || { vinculo, baulera, lista: [] };
+    g.lista.push(i); grupos.set(clave, g);
+  }
+  const out: Cuota[] = [];
+  for (const [clave, g] of grupos) {
+    g.lista.sort((a, b) => Date.parse(a.fecha) - Date.parse(b.fecha));
+    let c: Cuota | null = null;
+    for (const i of g.lista) {
+      if (!c || c.pagada || diasEntre(c.vence, i.fecha) > DIAS_MISMA_CUOTA) {
+        c = { clave, vinculo: g.vinculo, mes: mesAR(i.fecha), vence: i.fecha, monto: i.monto, intentos: 0, rechazos: 0, pagada: null, via: null, motivo: '', email: i.email, baulera: g.baulera, subIds: [], sinDebito: false };
+        out.push(c);
+      }
+      c.intentos++;
+      if (i.subId && !c.subIds.includes(i.subId)) c.subIds.push(i.subId);
+      if (!c.email && i.email) c.email = i.email;
+      if (i.estado === 'aprobado') { c.pagada = i.aprobado; c.via = 'debito'; c.monto = i.monto; }
+      else if (i.estado === 'rechazado') { c.rechazos++; if (!c.motivo) c.motivo = i.motivo; if (!c.pagada) c.monto = i.monto; }
+    }
+  }
+  return out;
+}
+
+// PURO: arma el estudio completo.
+export function armarEstudio(e: EntradaEstudio): Estudio {
+  const mesHoy = e.hoy.slice(0, 7);
+  const hoyIso = mediodia(e.hoy);
+  const desde = e.meses[0], hasta = e.meses[e.meses.length - 1];
+  const intentos = e.pagos.map((p) => aIntento(p, e.cuenta.id)).filter((i): i is Intento => !!i);
+  const unicos = [...new Map(intentos.map((i) => [i.id, i])).values()];
+  const cuotas = armarCuotas(unicos);
+
+  const roomPorCodigo = new Map<string, RoomEst>();
+  for (const r of e.rooms) roomPorCodigo.set(canon(r.space), r);
+  const reservaPorSub = new Map<string, ReservaEst>();
+  for (const r of e.reservas) if (r.mpPreapprovalId) reservaPorSub.set(r.mpPreapprovalId, r);
+  const reservaDe = (c: Cuota): ReservaEst | undefined => c.subIds.map((s) => reservaPorSub.get(s)).find(Boolean);
+  const codigoDe = (c: Cuota): string => { const r = reservaDe(c); return (r && r.status === 'active' && r.bauleraCodigo ? canon(r.bauleraCodigo) : '') || c.baulera || (r ? canon(r.bauleraCodigo || '') : ''); };
+
+  // Meses adeudados de las bauleras con pago pendiente que Mercado Pago ya no intenta cobrar.
+  for (const r of e.rooms) {
+    if (r.status !== 'occupied' || !r.pagoPendiente || !r.pagoPendienteDesde) continue;
+    const code = canon(r.space);
+    for (let m = String(r.pagoPendienteDesde).slice(0, 7); m <= mesHoy; m = sigMes(m)) {
+      if (m < '2000-01' || cuotas.some((c) => c.mes === m && codigoDe(c) === code)) continue;
+      const vence = m === String(r.pagoPendienteDesde).slice(0, 7) ? mediodia(String(r.pagoPendienteDesde).slice(0, 10)) : mediodia(`${m}-01`);
+      if (vence > hoyIso) continue;
+      cuotas.push({ clave: `b:${code}`, vinculo: 'baulera', mes: m, vence, monto: Number(r.priceOverride ?? r.price) || 0, intentos: 0, rechazos: 0, pagada: null, via: null, motivo: 'sin_debito', email: minus(r.tenantEmail), baulera: code, subIds: [], sinDebito: true });
+    }
+  }
+
+  // Pagos por fuera del débito: links de deuda y transferencias. Cada uno apaga una sola cuota.
+  const usados = new Set<string>();
+  for (const c of cuotas.filter((x) => !x.pagada).sort((a, b) => a.vence.localeCompare(b.vence))) {
+    const code = codigoDe(c); const res = reservaDe(c);
+    const d = e.deudas.find((x) => x.tipo === 'mes_adeudado' && x.status === 'paid' && !!x.paidAt
+      && (x.periodos && x.periodos.length ? x.periodos : [x.periodo]).includes(c.mes) && !usados.has(`d:${x.id}|${c.mes}`)
+      && ((!!code && canon(x.bauleraCodigo) === code) || (!!res && !!x.reservationId && x.reservationId === res.id) || (!!c.email && minus(x.email) === c.email)));
+    if (d) { usados.add(`d:${d.id}|${c.mes}`); c.pagada = String(d.paidAt); c.via = 'link'; continue; }
+    const ti = e.transferencias.findIndex((x, k) => !!code && canon(x.bauleraCodigo) === code && x.periods.includes(c.mes) && !usados.has(`t:${k}|${c.mes}`));
+    if (ti >= 0) { usados.add(`t:${ti}|${c.mes}`); c.pagada = mediodia(e.transferencias[ti].paidOn); c.via = 'transferencia'; }
+  }
+
+  // ¿El que debe sigue ocupando la baulera? true / false / null (no se puede saber).
+  const sigue = (c: Cuota): boolean | null => {
+    const res = reservaDe(c);
+    const room = roomPorCodigo.get(codigoDe(c));
+    if (room) {
+      if (room.status !== 'occupied') return false;
+      if (room.pagoPendiente) return true;
+      if (res && room.reservationId && room.reservationId === res.id) return true;
+      const mail = minus(room.tenantEmail);
+      if (mail && c.email && mail === c.email) return true;
+      const asignada = Date.parse(String(room.assignedAt || ''));
+      return !Number.isFinite(asignada) || asignada <= Date.parse(c.vence);
+    }
+    if (c.email && e.rooms.some((r) => r.status === 'occupied' && minus(r.tenantEmail) === c.email)) return true;
+    return null;
+  };
+
+  // Ventas que no se concretaron: suscripciones que nunca cobraron y cuyo titular no ocupa hoy.
+  const subsQueCobraron = new Set(unicos.filter((i) => i.estado === 'aprobado' && i.subId).map((i) => i.subId));
+  const clavesQueCobraron = new Set(cuotas.filter((c) => c.pagada && c.via === 'debito').map((c) => c.clave));
+  const noConcretada = (c: Cuota): boolean => {
+    if (c.pagada || c.sinDebito) return false;
+    const nuncaCobro = c.subIds.length ? !c.subIds.some((s) => subsQueCobraron.has(s)) : !clavesQueCobraron.has(c.clave);
+    if (!nuncaCobro) return false;
+    // Adentro = la baulera está ocupada por quien ya la ocupaba cuando venció la cuota.
+    const adentro = sigue(c) === true;
+    return !adentro;
+  };
+  const altasNoConcretadas = cuotas.filter(noConcretada);
+  const validas = cuotas.filter((c) => !altasNoConcretadas.includes(c));
+
+  const estadoDe = (c: Cuota): { estado: EstadoCuota; dias: number; sigueAdentro: boolean | null } => {
+    if (c.pagada) return { estado: c.rechazos === 0 && c.via === 'debito' ? 'primer_intento' : 'con_atraso', dias: Math.max(0, diasEntre(c.vence, c.pagada)), sigueAdentro: null };
+    const dias = Math.max(0, diasEntre(c.vence, hoyIso)); const s = sigue(c);
+    if (s === false || dias >= DIAS_INCOBRABLE) return { estado: 'incobrable', dias, sigueAdentro: s };
+    return { estado: !c.sinDebito && dias <= DIAS_REINTENTO ? 'en_reintento' : 'en_mora', dias, sigueAdentro: s };
+  };
+  const vistas = validas.map((c) => ({ c, ...estadoDe(c) }));
+  const enVentana = vistas.filter((v) => v.c.mes >= desde && v.c.mes <= hasta);
+
+  const meses: MesEstudio[] = e.meses.map((mes) => {
+    const l = enVentana.filter((v) => v.c.mes === mes);
+    const tarde = l.filter((v) => v.estado === 'con_atraso');
+    const impagas = l.filter((v) => !v.c.pagada);
+    const cuando = (v: typeof l[number]) => mesAR(String(v.c.pagada));
+    const suma = (x: typeof l) => r2(x.reduce((s, v) => s + v.c.monto, 0));
+    const primerIntento = l.filter((v) => v.estado === 'primer_intento').length;
+    return {
+      mes, parcial: mes === mesHoy, error: e.mesesConError.includes(mes),
+      cuotas: l.length, monto: suma(l), primerIntento,
+      atrasoMismoMes: tarde.filter((v) => cuando(v) <= mes).length,
+      atrasoMesSiguiente: tarde.filter((v) => cuando(v) === sigMes(mes)).length,
+      atrasoDespues: tarde.filter((v) => cuando(v) > sigMes(mes)).length,
+      sinPagar: impagas.length,
+      enReintento: impagas.filter((v) => v.estado === 'en_reintento').length,
+      enMora: impagas.filter((v) => v.estado === 'en_mora').length,
+      incobrable: impagas.filter((v) => v.estado === 'incobrable').length,
+      montoSinPagar: suma(impagas), montoIncobrable: suma(impagas.filter((v) => v.estado === 'incobrable')),
+      pctNoATermino: pct(l.length - primerIntento, l.length), pctSinCobrar: pct(impagas.length, l.length),
+      demoraMediana: mediana(tarde.map((v) => v.dias)),
+    };
+  });
+
+  // Totales: solo meses cerrados y leídos (el mes en curso todavía se está cobrando).
+  const cerrados = meses.filter((m) => !m.parcial && !m.error);
+  const enCerrados = enVentana.filter((v) => cerrados.some((m) => m.mes === v.c.mes));
+  const sum = (f: (m: MesEstudio) => number) => cerrados.reduce((s, m) => s + f(m), 0);
+  const tCuotas = sum((m) => m.cuotas), tPrimer = sum((m) => m.primerIntento), tSin = sum((m) => m.sinPagar);
+  const tAtraso = sum((m) => m.atrasoMismoMes + m.atrasoMesSiguiente + m.atrasoDespues);
+  const tMonto = r2(sum((m) => m.monto)), tMontoSin = r2(sum((m) => m.montoSinPagar)), tMontoInc = r2(sum((m) => m.montoIncobrable));
+
+  const tardias = enVentana.filter((v) => v.estado === 'con_atraso').map((v) => v.dias);
+  const TR = [['Hasta 3 días', 0, 3], ['4 a 10 días', 4, 10], ['11 a 30 días', 11, 30], ['31 a 60 días', 31, 60], ['Más de 60 días', 61, Infinity]] as const;
+
+  const porMotivo = new Map<string, number>();
+  for (const v of enVentana) if (v.estado !== 'primer_intento' && v.c.motivo && !v.c.sinDebito) { const k = motivoLlano(v.c.motivo); porMotivo.set(k, (porMotivo.get(k) || 0) + 1); }
+
+  const abiertas = enVentana.filter((v) => !v.c.pagada).sort((a, b) => b.dias - a.dias);
+  const TA = [[`Hasta ${DIAS_REINTENTO} días`, 0, DIAS_REINTENTO], [`${DIAS_REINTENTO + 1} a 30 días`, DIAS_REINTENTO + 1, 30], ['31 a 60 días', 31, 60], [`61 a ${DIAS_INCOBRABLE - 1} días`, 61, DIAS_INCOBRABLE - 1], [`${DIAS_INCOBRABLE} días o más`, DIAS_INCOBRABLE, Infinity]] as const;
+  const montoDe = (x: typeof abiertas) => r2(x.reduce((s, v) => s + v.c.monto, 0));
+  const casos: CasoAbierto[] = abiertas.map((v) => {
+    const code = codigoDe(v.c); const room = roomPorCodigo.get(code); const res = reservaDe(v.c);
+    const cliente = (v.sigueAdentro !== false && room?.currentTenant) || res?.customerName || v.c.email || '';
+    return { baulera: room?.space || code || '—', cliente, mes: v.c.mes, monto: v.c.monto, dias: v.dias, estado: v.estado as CasoAbierto['estado'], motivo: motivoLlano(v.c.motivo), intentos: v.c.intentos, sinDebito: v.c.sinDebito, sigueAdentro: v.sigueAdentro };
+  });
+
+  const porCliente = new Map<string, number>();
+  const clientes = new Set<string>();
+  for (const v of enVentana) { clientes.add(v.c.clave); if (v.estado !== 'primer_intento') porCliente.set(v.c.clave, (porCliente.get(v.c.clave) || 0) + 1); }
+  const reinc = [...porCliente.values()].filter((n) => n >= 2);
+  const totalAtrasos = [...porCliente.values()].reduce((s, n) => s + n, 0);
+
+  const vinculo: Record<Vinculo, number> = { baulera: 0, suscripcion: 0, pagador: 0, ninguno: 0 };
+  for (const c of cuotas) if (!c.sinDebito) vinculo[c.vinculo] += c.intentos;
+
+  const ocupadas = e.rooms.filter((r) => r.status === 'occupied').length;
+  const bloqueadas = e.rooms.filter((r) => r.status === 'blocked').length;
+
+  return {
+    hoy: e.hoy, desde, hasta,
+    criterio: { diasReintento: DIAS_REINTENTO, diasIncobrable: DIAS_INCOBRABLE, diasMismaCuota: DIAS_MISMA_CUOTA },
+    ocupacion: {
+      ocupadas, habilitadas: e.rooms.length - bloqueadas, bloqueadas, total: e.rooms.length,
+      pct: pct(ocupadas, e.rooms.length - bloqueadas), pctSobreTotal: pct(ocupadas, e.rooms.length),
+      pagoPendiente: e.rooms.filter((r) => r.status === 'occupied' && r.pagoPendiente).length,
+    },
+    totales: {
+      meses: cerrados.length, cuotas: tCuotas, monto: tMonto, primerIntento: tPrimer, conAtraso: tAtraso,
+      porLink: enCerrados.filter((v) => v.c.via === 'link').length, porTransferencia: enCerrados.filter((v) => v.c.via === 'transferencia').length,
+      sinPagar: tSin, montoSinPagar: tMontoSin, incobrable: sum((m) => m.incobrable), montoIncobrable: tMontoInc,
+      pctNoATermino: pct(tCuotas - tPrimer, tCuotas), pctRecuperado: pct(tAtraso, tCuotas - tPrimer), pctSinCobrar: pct(tSin, tCuotas),
+      pctMontoSinCobrar: pct(tMontoSin, tMonto), pctMontoIncobrable: pct(tMontoInc, tMonto),
+    },
+    meses,
+    demoras: {
+      casos: tardias.length, mediana: mediana(tardias), promedio: tardias.length ? r1(tardias.reduce((s, n) => s + n, 0) / tardias.length) : null,
+      tramos: TR.map(([tramo, a, b]) => ({ tramo, n: tardias.filter((d) => d >= a && d <= b).length })),
+    },
+    motivos: [...porMotivo.entries()].map(([motivo, n]) => ({ motivo, n })).sort((a, b) => b.n - a.n || a.motivo.localeCompare(b.motivo)),
+    abierta: {
+      cantidad: abiertas.length, total: montoDe(abiertas),
+      enReintento: montoDe(abiertas.filter((v) => v.estado === 'en_reintento')), enMora: montoDe(abiertas.filter((v) => v.estado === 'en_mora')), incobrable: montoDe(abiertas.filter((v) => v.estado === 'incobrable')),
+      tramos: TA.map(([tramo, a, b]) => { const x = abiertas.filter((v) => v.dias >= a && v.dias <= b); return { tramo, n: x.length, monto: montoDe(x) }; }),
+      casos,
+    },
+    reincidencia: { clientes: clientes.size, conAtraso: porCliente.size, reincidentes: reinc.length, pctDeLosAtrasos: pct(reinc.reduce((s, n) => s + n, 0), totalAtrasos) },
+    calidad: {
+      pagosLeidos: new Set(e.pagos.map((p) => String(p.id))).size, debitos: unicos.length, vinculo,
+      cuotasSinDebito: enVentana.filter((v) => v.c.sinDebito).length, altasNoConcretadas: altasNoConcretadas.filter((c) => c.mes >= desde && c.mes <= hasta).length,
+      mesesConError: e.mesesConError, cuenta: e.cuenta,
+    },
+  };
+}
+
+// ------------------------------------------------------------------ lectura (Mercado Pago + base)
+
+const texto = (x: unknown): string => {
+  if (!x) return '';
+  const t = x as { toDate?: () => Date };
+  return typeof t.toDate === 'function' ? t.toDate().toISOString() : String(x);
+};
+const achicar = (p: MpPago): MpPago => ({
+  id: p.id, status: p.status, status_detail: p.status_detail, operation_type: p.operation_type, transaction_amount: p.transaction_amount,
+  date_created: p.date_created, date_approved: p.date_approved, collector_id: p.collector_id ?? p.collector?.id,
+  external_reference: p.external_reference, description: p.description,
+  payer: p.payer ? { id: p.payer.id, email: p.payer.email } : null,
+  metadata: p.metadata && p.metadata['preapproval_id'] ? { preapproval_id: p.metadata['preapproval_id'] } : null,
+  point_of_interaction: p.point_of_interaction ? { type: p.point_of_interaction.type, transaction_data: { subscription_id: p.point_of_interaction.transaction_data?.subscription_id } } : null,
+});
+
+const TTL_RECIENTE_MS = 15 * 60_000;      // el mes en curso y el anterior cambian seguido
+const TTL_VIEJO_MS = 6 * 3600_000;        // los meses cerrados casi no cambian
+const cacheMes = new Map<string, { at: number; pagos: MpPago[] }>();
+export function vaciarCacheMorosidad(): void { cacheMes.clear(); }
+
+async function pagosDelMes(mes: string, mesHoy: string, forzar: boolean): Promise<MpPago[]> {
+  const c = cacheMes.get(mes);
+  const ttl = mes >= sigMes(mesHoy, -1) ? TTL_RECIENTE_MS : TTL_VIEJO_MS;
+  if (c && !forzar && Date.now() - c.at < ttl) return c.pagos;
+  const pagos = (await buscarCreados(mes) as MpPago[]).map(achicar);
+  cacheMes.set(mes, { at: Date.now(), pagos });
+  return pagos;
+}
+
+export const MESES_MAX = 24;
+export async function leerEstudio(cantidadMeses: number, hoy: string, forzar = false): Promise<Estudio & { at: string }> {
+  const mesHoy = hoy.slice(0, 7);
+  const n = Math.min(MESES_MAX, Math.max(1, Math.floor(cantidadMeses) || 12));
+  const meses = Array.from({ length: n }, (_, k) => sigMes(mesHoy, k - (n - 1)));
+  // Un mes más hacia atrás: sirve para entender (cuotas que venían de antes), no se informa.
+  const aLeer = [sigMes(meses[0], -1), ...meses];
+  const cuenta = await miCuenta();
+  const pagos: MpPago[] = []; const mesesConError: string[] = [];
+  const TANDA = 4; // de a pocos meses a la vez, para no saturar a Mercado Pago
+  for (let k = 0; k < aLeer.length; k += TANDA) {
+    await Promise.all(aLeer.slice(k, k + TANDA).map(async (m) => {
+      try { pagos.push(...await pagosDelMes(m, mesHoy, forzar)); }
+      catch (err) { console.error(`[morosidad] no se pudo leer ${m}:`, err instanceof Error ? err.message : err); mesesConError.push(m); }
+    }));
+  }
+  // Sin ningún mes leído no hay estudio: se avisa, nunca se muestra un cero.
+  if (mesesConError.length === aLeer.length) throw new Error('Mercado Pago no responde');
+  const [debtsS, transfS, resS, roomsS] = await Promise.all([
+    db.collection('debts').get(), db.collection('payments').where('type', '==', 'transfer').get(),
+    db.collection('reservations').get(), db.collection('storageRooms').get(),
+  ]);
+  const deudas: DeudaEst[] = debtsS.docs.map((d) => { const x = d.data(); return { id: d.id, tipo: String(x['tipo'] || ''), status: String(x['status'] || ''), bauleraCodigo: String(x['bauleraCodigo'] || ''), reservationId: String(x['reservationId'] || ''), email: String(x['email'] || ''), periodo: String(x['periodo'] || ''), periodos: Array.isArray(x['periodos']) ? x['periodos'].map(String) : [], paidAt: texto(x['paidAt']) || null }; });
+  const transferencias: TransferEst[] = transfS.docs.map((d) => d.data()).filter((x) => x['status'] === 'approved').map((x) => ({ bauleraCodigo: String(x['bauleraCodigo'] || ''), periods: Array.isArray(x['periods']) ? x['periods'].map(String) : [String(x['period'] || '')], paidOn: String(x['paidOn'] || '') })).filter((t) => /^\d{4}-\d{2}-\d{2}$/.test(t.paidOn));
+  const reservas: ReservaEst[] = resS.docs.map((d) => { const x = d.data(); return { id: d.id, status: String(x['status'] || ''), mpPreapprovalId: String(x['mpPreapprovalId'] || ''), bauleraCodigo: String(x['bauleraCodigo'] || ''), customerName: String(x['customerName'] || ''), customerEmail: String(x['customerEmail'] || '') }; });
+  const rooms: RoomEst[] = roomsS.docs.map((d) => { const x = d.data(); return { id: d.id, space: String(x['space'] || x['name'] || d.id), status: String(x['status'] || ''), price: x['price'] as number | string, priceOverride: (x['priceOverride'] ?? null) as number | string | null, tenantEmail: String(x['tenantEmail'] || ''), currentTenant: String(x['currentTenant'] || ''), reservationId: String(x['reservationId'] || ''), assignedAt: texto(x['assignedAt']), pagoPendiente: x['pagoPendiente'] === true, pagoPendienteDesde: texto(x['pagoPendienteDesde']) || null }; });
+  const estudio = armarEstudio({ hoy, meses, mesesConError: mesesConError.filter((m) => meses.includes(m)).sort(), pagos, cuenta, deudas, transferencias, reservas, rooms });
+  return { ...estudio, at: new Date().toISOString() };
+}

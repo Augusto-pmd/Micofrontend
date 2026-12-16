@@ -38,6 +38,7 @@ import { transfersRouter } from './routes/admin/transfers';
 import { cajaRouter } from './routes/admin/caja';
 import { pagoPendienteRouter } from './routes/admin/pagoPendiente';
 import { bajasRouter } from './routes/admin/bajas';
+import { morosidadRouter } from './routes/admin/morosidad';
 
 // Middleware
 import { requireAuth } from './middleware/requireAuth';
@@ -125,6 +126,7 @@ app.use('/admin/transfers', requireAuth, requireStaff, transfersRouter);
 app.use('/admin/pago-pendiente', requireAuth, requireStaff, pagoPendienteRouter);
 app.use('/admin/bajas', requireAuth, requireStaff, bajasRouter);
 app.use('/admin/caja', requireAuth, requireOwner, cajaRouter); // caja y fee: SOLO dueños
+app.use('/admin/morosidad', requireAuth, requireOwner, morosidadRouter); // estudio de morosidad: SOLO dueños
 app.use('/my-account', myAccountRouter);
 app.use('/portal', portalRouter);
 

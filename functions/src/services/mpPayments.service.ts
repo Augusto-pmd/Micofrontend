@@ -108,8 +108,24 @@ async function buscar(range: 'date_approved' | 'date_last_updated', month: strin
   throw new Error('Hay demasiados cobros para leer el mes completo');
 }
 
+// TODOS los pagos CREADOS en el mes, de cualquier estado (aprobados y rechazados). Lo usa el estudio
+// de morosidad. Avanza por lo que Mercado Pago realmente devuelve y corta por el total informado:
+// no depende de que respete el tamaño de página pedido.
+export async function buscarCreados(month: string): Promise<MpPay[]> {
+  const { begin, end } = rangoMes(month);
+  const out: MpPay[] = [];
+  for (let page = 0; page < MAX_PAGES * 2; page++) {
+    const q = `range=date_created&begin_date=${encodeURIComponent(begin)}&end_date=${encodeURIComponent(end)}&sort=date_created&criteria=asc&limit=${PAGE}&offset=${out.length}`;
+    const d = await get(`/v1/payments/search?${q}`) as { results?: MpPay[]; paging?: { total?: number } };
+    const r = d.results || [];
+    out.push(...r);
+    if (!r.length || out.length >= (d.paging?.total ?? 0)) return out;
+  }
+  throw new Error("Hay demasiados pagos para leer el mes completo");
+}
+
 let cuentaCache: MpCuenta | null = null;
-async function miCuenta(): Promise<MpCuenta> {
+export async function miCuenta(): Promise<MpCuenta> {
   if (cuentaCache) return cuentaCache;
   const d = await get('/users/me') as { id?: string | number; nickname?: string; company?: { corporate_name?: string; brand_name?: string } };
   if (!d.id) throw new Error('Mercado Pago no informó la cuenta');

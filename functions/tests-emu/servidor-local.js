@@ -14,6 +14,39 @@ mp.fetchMonth = async () => ({
   cobros: 12100000, cantidad: 61, devoluciones: 121000, comisiones: 350000, otros: { cantidad: 2, total: 800000 },
   cuenta: { id: '1', nombre: 'CUENTA DE PRUEBA' }, at: new Date().toISOString(), viejo: false,
 });
+// MOROSIDAD: un año de débitos INVENTADOS del piso 3 (rechazos, pagos con atraso, un cliente que
+// dejó de pagar, uno que se fue debiendo y uno que pagó con link). Ningún dato real.
+const hoyDia = new Date(Date.now() - 3 * 3600000).toISOString().slice(0, 10);
+const mesRel = (k) => { const [y, m] = hoyDia.slice(0, 7).split('-').map(Number); return new Date(Date.UTC(y, m - 1 + k, 1)).toISOString().slice(0, 7); };
+let idPago = 900000;
+const debitoDemo = (mes, dia, n, status) => ({
+  id: idPago++, status, status_detail: status === 'rejected' ? (n % 4 === 0 ? 'cc_rejected_card_disabled' : n % 7 === 0 ? 'cc_rejected_high_risk' : 'cc_rejected_insufficient_amount') : 'accredited',
+  operation_type: 'recurring_payment', transaction_amount: 100000 + (n % 5) * 40000, collector_id: 1,
+  date_created: mes + '-' + String(dia).padStart(2, '0') + 'T09:00:00.000-03:00', date_approved: status === 'approved' ? mes + '-' + String(dia).padStart(2, '0') + 'T09:00:05.000-03:00' : null,
+  external_reference: 'MiContainer Baulera A3-' + String(n).padStart(3, '0'), payer: { id: 1000 + n, email: 'p' + n + '@prueba.test' },
+  point_of_interaction: { type: 'SUBSCRIPTIONS', transaction_data: { subscription_id: 'sub-a3-' + n } },
+});
+const pagosDemo = (mes) => {
+  const k = [-14, -13, -12, -11, -10, -9, -8, -7, -6, -5, -4, -3, -2, -1, 0].find((x) => mesRel(x) === mes);
+  if (k === undefined) return [];
+  const out = [];
+  for (let n = 1; n <= 64; n++) {
+    if (n === 22 || n === 39) continue;
+    const R = (...dias) => dias.forEach((d) => out.push(debitoDemo(mes, d, n, 'rejected')));
+    const OK = (d) => out.push(debitoDemo(mes, d, n, 'approved'));
+    if (n === 40) { if (k < -5) OK(1); else if (k === -5) R(1, 4, 6); continue; }        // se fue debiendo: hoy la baulera está libre
+    if (n === 10) { if (k < -4) OK(1); else if (k <= -2) R(1, 4, 6); continue; }         // dejó de pagar y sigue adentro (después, pago pendiente)
+    if (n === 15 && k === -1) { R(1, 4, 7); continue; }                                  // debe el mes pasado
+    if (n === 30 && k === -2) { R(1, 4, 6); continue; }                                  // lo pagó con un link de deuda
+    if (n === 12 && k === 0) { R(Math.max(1, Number(hoyDia.slice(8, 10)) - 2)); continue; } // rebotó hace dos días: Mercado Pago reintenta
+    const h = (n * 7 + (k + 14) * 5) % 13;
+    if (h === 0) { R(1); OK(4); } else if (h === 1 && n % 2) { R(1, 4); OK(9); } else if (h === 2 && n % 3 === 0) { R(1, 4, 6); OK(19); } else OK(1);
+  }
+  return out.filter((x) => x.date_created.slice(0, 10) <= hoyDia);
+};
+mp.buscarCreados = async (mes) => pagosDemo(mes);
+mp.miCuenta = async () => ({ id: '1', nombre: 'CUENTA DE PRUEBA' });
+
 // Caso de prueba A1-007: débito pausado desde agosto (julio se pagó con un link de deuda).
 subs.searchSubscriptionsCached = async () => [{ id: 'sub-a1007', status: 'paused', externalReference: 'MiContainer Baulera A1-007', payerEmail: 'siete@prueba.test', amount: 291000, reason: '', lastModified: '2026-08-20' }];
 // Caja del mes en curso: 3 suscripciones autorizadas de prueba; a dos les falta el débito de este mes.
@@ -92,5 +125,8 @@ const { db } = require('../lib/config/firebase.js');
   await db.collection('storageRooms').doc('A3-020').set({ pagoPendiente: true, pagoPendienteDesde: '2026-11-01', pagoPendienteMotivo: 'manual', resuscripcion: { planId: 'emu-plan-rs-A320-prueba', initPoint: 'https://www.mercadopago.com.ar/subscriptions/emulator-plan?rs=A3-020', monto: 100000, desde: 'hoy', creadaAt: hace44, creadaPor: 'prueba', vence: new Date(Date.now() + 4 * 3600000).toISOString() } }, { merge: true });
   await db.collection('customers').doc('c1').set({ fullName: 'Cliente Uno', firstName: 'Cliente', lastName: 'Uno', email: 'uno@prueba.test', phone: '1155550001', dni: '30111222', createdAt: now, bauleraCodigo: 'A1-001', storageRoomId: 'A1-001' });
   await db.collection('customers').doc('c2').set({ fullName: 'Cliente Sin Mail', firstName: 'Cliente', lastName: 'Sin Mail', email: '-', phone: '-', dni: '30-11111111-4', createdAt: now });
+  // Morosidad (datos inventados): A3-010 con pago pendiente desde el mes pasado; A3-030 pagó con link.
+  await db.collection('storageRooms').doc('A3-010').update({ pagoPendiente: true, pagoPendienteDesde: mesRel(-1) + '-01', pagoPendienteMotivo: 'manual' });
+  await db.collection('debts').doc('demo-a3030').set({ id: 'demo-a3030', tipo: 'mes_adeudado', status: 'paid', bauleraCodigo: 'A3-030', cliente: 'Cliente 30', email: 'p30@prueba.test', periodo: mesRel(-2), monto: 100000, sentAt: mesRel(-2) + '-15T12:00:00.000Z', paidAt: mesRel(-2) + '-18T15:00:00.000Z', reservationId: '' });
   http.createServer(api).listen(5055, '127.0.0.1', () => console.log('listo en http://127.0.0.1:5055'));
 })();
