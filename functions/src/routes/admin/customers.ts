@@ -1,13 +1,12 @@
 import { Router, Request, Response } from 'express';
 import { db, auth } from '../../config/firebase';
 import { verifyToken } from '../../middleware/verifyToken';
-import { paginate } from '../../utils/pagination';
+import { unaFilaPorCliente, buscarClientes } from '../../services/customerList.service';
 
 export const customersRouter = Router();
 
-// Tope de seguridad para el path de búsqueda en memoria (substring no es
-// indexable en Firestore). A esta escala (cientos-miles) es aceptable.
-const SEARCH_SCAN_CAP = 3000;
+// Tope de seguridad: la lista se arma en memoria. A esta escala (cientos-miles) es aceptable.
+const SCAN_CAP = 3000;
 
 // Normaliza un doc de cliente al formato que espera el frontend
 function normalizeCustomer(raw: any) {
@@ -28,63 +27,35 @@ function normalizeCustomer(raw: any) {
   };
 }
 
-// GET /customer
-// Soporta dos modos:
-//  - Navegación normal → paginación en Firestore (count + limit/cursor), eficiente.
-//  - Con ?search= → fallback en memoria acotado (substring no es indexable).
-// Acepta ?cursor=<id> para paginación por cursor; mantiene page/limit/total/totalPages.
+// GET /customer?page=&limit=&search=
+// Lista TODOS los clientes (con o sin fecha de alta), una fila por cliente, y pagina en memoria.
+// Mantiene page/limit/total/totalPages. Reglas en services/customerList.service.ts.
 customersRouter.get('/', verifyToken, async (req: Request, res: Response) => {
   try {
-    const page = parseInt(req.query['page'] as string) || 1;
-    const limit = parseInt(req.query['limit'] as string) || 10;
-    const cursor = req.query['cursor'] as string | undefined;
-    const search = (req.query['search'] as string | undefined)?.toLowerCase();
+    const page = Math.max(1, parseInt(req.query['page'] as string) || 1);
+    const limit = Math.max(1, parseInt(req.query['limit'] as string) || 10);
+    const search = (req.query['search'] as string | undefined) || '';
 
-    // ── Path de búsqueda: escaneo acotado en memoria ──────────────────
-    if (search) {
-      const snapshot = await db
-        .collection('customers')
-        .orderBy('createdAt', 'desc')
-        .limit(SEARCH_SCAN_CAP)
-        .get();
-      if (snapshot.size === SEARCH_SCAN_CAP) {
-        console.warn(`[customers] búsqueda alcanzó el tope de ${SEARCH_SCAN_CAP} docs`);
-      }
-      let all = snapshot.docs.map((d) => normalizeCustomer({ id: d.id, ...d.data() })) as any[];
-      all = all.filter((c: any) =>
-        c.user?.firstName?.toLowerCase().includes(search) ||
-        c.user?.lastName?.toLowerCase().includes(search) ||
-        c.user?.email?.toLowerCase().includes(search) ||
-        c.firstName?.toLowerCase().includes(search) ||
-        c.dni?.toLowerCase().includes(search) ||
-        c.fullName?.toLowerCase().includes(search)
-      );
-      const total = all.length;
-      const start = (page - 1) * limit;
-      const data = all.slice(start, start + limit);
-      res.json({
-        data,
-        total,
-        page,
-        limit,
-        totalPages: Math.max(1, Math.ceil(total / limit)),
-        nextCursor: null, // el cursor no aplica al modo búsqueda
-      });
-      return;
-    }
+    // Se leen TODOS los clientes, sin ordenar en la base: ordenar por fecha de alta dejaba afuera
+    // a los que no la tienen cargada (ver services/customerList.service.ts).
+    const [custSnap, roomSnap] = await Promise.all([
+      db.collection('customers').limit(SCAN_CAP).get(),
+      db.collection('storageRooms').select('customerId').get(),
+    ]);
+    if (custSnap.size === SCAN_CAP) console.warn(`[customers] la lista alcanzó el tope de ${SCAN_CAP} registros`);
+    const referenciados = new Set(roomSnap.docs.map((d) => String((d.data() as Record<string, unknown>)['customerId'] || '')).filter(Boolean));
+    const todos = unaFilaPorCliente(custSnap.docs.map((d) => ({ ...d.data(), id: d.id })), referenciados);
+    const filtrados = buscarClientes(todos, search);
 
-    // ── Path normal: paginación en Firestore ──────────────────────────
-    const baseQuery = db.collection('customers').orderBy('createdAt', 'desc');
-    const result = await paginate('customers', baseQuery, { page, limit, cursor });
-    const data = result.docs.map((d) => normalizeCustomer({ id: d.id, ...d.data() }));
-
+    const total = filtrados.length;
+    const start = (page - 1) * limit;
     res.json({
-      data,
-      total: result.total,
-      page: result.page,
-      limit: result.limit,
-      totalPages: result.totalPages,
-      nextCursor: result.nextCursor,
+      data: filtrados.slice(start, start + limit).map((c) => normalizeCustomer(c)),
+      total,
+      page,
+      limit,
+      totalPages: Math.max(1, Math.ceil(total / limit)),
+      nextCursor: null, // la lista se arma en memoria: no hay cursor
     });
   } catch (err) {
     console.error('GET /customer error:', err);

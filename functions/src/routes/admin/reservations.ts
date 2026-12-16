@@ -67,6 +67,8 @@ adminReservationsRouter.get('/', requireAuth, async (req, res: Response) => {
         startDate:    data['startDate'],
         duration:     data['duration'],
         addons:       data['addons'] || [],
+        // Adicionales ya entregados/coordinados: { lock: { at, by }, ... } (16/12/2026)
+        addonsEntregados: data['addonsEntregados'] || {},
         promosApplied: data['promosApplied'] || [],
         storageRoomId: data['storageRoomId'] || null,
         bauleraCodigo: data['bauleraCodigo'] || null,
@@ -608,6 +610,34 @@ adminReservationsRouter.patch('/:id', requireAuth, async (req, res: Response) =>
     res.json({ message: 'Updated' });
   } catch (err) {
     res.status(500).json({ error: 'Could not update reservation' });
+  }
+});
+
+// POST /admin/reservations/:id/addon-entregado { addon: 'lock'|'pack'|'pickup', hecho?: boolean }
+// ENTREGAS (16/12/2026, pedido Augusto): el candado y el kit se entregan y cobran en persona, y el
+// retiro se coordina. Antes no había forma de marcarlos como hechos: el aviso del Dashboard no bajaba
+// nunca y el operador no sabía qué faltaba. hecho:false deshace la marca. Solo toca ese dato de la venta.
+adminReservationsRouter.post('/:id/addon-entregado', requireAuth, async (req, res: Response) => {
+  try {
+    const addon = String(req.body?.addon || '');
+    const hecho = req.body?.hecho !== false;
+    if (!['lock', 'pack', 'pickup'].includes(addon)) { res.status(400).json({ error: 'Adicional inválido' }); return; }
+    const ref = db.collection('reservations').doc(req.params.id);
+    const snap = await ref.get();
+    if (!snap.exists) { res.status(404).json({ error: 'Venta no encontrada' }); return; }
+    const r = snap.data() as Record<string, unknown>;
+    if (!Array.isArray(r['addons']) || !(r['addons'] as string[]).includes(addon)) { res.status(409).json({ error: 'Esta venta no tiene ese adicional' }); return; }
+    const quien = String((req as unknown as { email?: string }).email || 'admin');
+    await ref.update({ [`addonsEntregados.${addon}`]: hecho ? { at: new Date().toISOString(), by: quien } : admin.firestore.FieldValue.delete() });
+    await logAudit({
+      actor: quien, via: 'admin', action: hecho ? 'adicional_entregado' : 'adicional_entrega_deshecha',
+      entity: 'reservation', entityId: req.params.id, branchId: String(r['sucursalId'] || '') || undefined,
+      detail: { baulera: r['bauleraCodigo'] || null, adicional: addon },
+    });
+    res.json({ ok: true, addon, hecho });
+  } catch (err) {
+    console.error('POST /admin/reservations/:id/addon-entregado error:', err);
+    res.status(500).json({ error: 'No se pudo guardar la entrega' });
   }
 });
 

@@ -72,6 +72,17 @@ const { db } = require('../lib/config/firebase.js');
   await room('A1-010', { areaM2: 11.25, price: 322000, status: 'reserved', heldByReservationId: 'MC-REVENTA', holdIndefinido: true });
   await db.collection('reservations').doc('MC-REVENTA').set({ id: 'MC-REVENTA', status: 'pending_payment', mpSubscriptionStatus: 'pending', storageRoomId: 'A1-010', bauleraCodigo: 'A1-010', paymentMode: 'plan', mpPlanId: 'emu-plan-reventa', m2: 11.25, monthly: 322000, customerName: 'Cliente Diez', customerEmail: 'diez@prueba.test', customerPhone: '1155550010', customerDni: '30101010', sucursalId: 'nordelta', createdAt: Timestamp.fromMillis(hace50), source: 'manual_admin' });
   await db.collection('audit_log').add({ actor: 'prueba', via: 'admin', action: 'liberar_baulera', entity: 'storageRoom', entityId: 'A1-010', ts: Timestamp.fromMillis(hace50 - 60000), detail: { baulera: 'A1-010', ocupanteAnterior: 'Cliente Diez' } });
+  // Entregas (16/12): dos ventas activas con adicionales por entregar / coordinar.
+  const ventaCon = (id, code, nombre, addons) => db.collection('reservations').doc(id).set({ id, status: 'active', mpSubscriptionStatus: 'authorized', mpPreapprovalId: 'sub-' + id, storageRoomId: code, bauleraCodigo: code, paymentMode: 'plan', category: 'Baulera', m2: 1.5, monthly: 67000, firstMonth: 0, startDate: '2026-12-11', duration: 1, addons, promosApplied: [], customerName: nombre, customerEmail: nombre.toLowerCase().replace(/ /g, '.') + '@prueba.test', customerPhone: '1155550099', customerDni: '30999000', sucursalId: 'nordelta', source: 'web', createdAt: Timestamp.fromMillis(Date.now() - 3 * 86400000) });
+  await ventaCon('MC-ENTREGA-1', 'A3-003', 'Cliente Tres', ['pickup', 'pack', 'lock']);
+  await ventaCon('MC-ENTREGA-2', 'A3-004', 'Cliente Cuatro', ['lock']);
+  // Lista de clientes (16/12): cliente de la importación vieja, SIN fecha de alta y cargado dos veces
+  // con el mismo contrato (caso A1-002), más uno sin fecha y sin pareja.
+  await room('A1-002', { status: 'occupied', currentTenant: 'Cliente Importado', contractNumber: 72 });
+  const importado = { fullName: 'Cliente Importado', firstName: 'Cliente', lastName: 'Importado', contractNumber: 72, email: 'importado@prueba.test', phone: '1155550072', dni: '30727272', bauleraCodigo: 'A1-002', isActive: true };
+  await db.collection('customers').doc('cust-72').set(importado);
+  await db.collection('customers').doc('cust-nordelta-72').set({ ...importado, branchId: 'nordelta' });
+  await db.collection('customers').doc('cust-nordelta-80').set({ fullName: 'Cliente Viejo Solo', firstName: 'Cliente', lastName: 'Viejo Solo', contractNumber: 80, email: 'viejo@prueba.test', branchId: 'nordelta', isActive: true });
   // Pago pendiente: A0-011 bloqueada con alguien adentro (para marcarla a mano); A3-012 ya marcada
   // por una baja vencida; A3-020 marcada y con un link de suscripcion al que le quedan 4 horas.
   await room('A0-011', { floor: 'PB', areaM2: 9, price: 250000, status: 'blocked', blockReason: 'Ocupada, pendiente de regularizar el pago' });
