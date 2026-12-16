@@ -14,6 +14,7 @@ import { getPricingByM2, recurringFor } from '../../services/pricing.service';
 import { registerTransfer, voidTransfer, validarTransferencia, mesesDesde, esMes, hoyAR, transferPeriodsByBaulera, TransferError } from '../../services/transfer.service';
 import { desanexarInquilinoDeBaulera, programarBaja } from '../../services/bajas.service';
 import { vencerLinks, venceLink } from '../../services/vencimientoLinks.service';
+import { registrarBajaSinFrenar } from '../../services/registroBajas.service';
 import { calcularDeuda, loadTablas } from '../../services/deudaCompleta.service';
 import { generateReservationId } from '../../utils/generateId';
 import { logAudit } from '../../services/audit.service';
@@ -876,6 +877,12 @@ adminReservationsRouter.post('/:id/cancel', requireAuth, async (req, res: Respon
       try { ocupaHasta = await programarBaja({ ...r, id: req.params.id }); }
       catch (e) { console.warn('[cancel] no se pudo programar la baja (libero ahora)', e); }
     }
+    // REGISTRO DE BAJAS (16/12/2026): la baja de un cliente que alquilaba queda asentada, con una
+    // foto de sus datos. Va ANTES de borrar al inquilino de la ficha. Una venta que nunca se pagó
+    // no es una baja y no se registra.
+    if (r.storageRoomId && r.status === 'active') {
+      await registrarBajaSinFrenar({ roomId: String(r.storageRoomId), venta: { ...r, id: req.params.id }, pedidaPor: 'empresa', origen: 'dar_de_baja', operador: String((req as any).email || (req as any).uid || 'admin'), ocupaHasta });
+    }
     if (r.storageRoomId && !ocupaHasta) {
       const roomRef = db.collection('storageRooms').doc(String(r.storageRoomId));
       try {
@@ -1022,6 +1029,11 @@ adminReservationsRouter.post('/liberar-baulera', requireAuth, async (req, res: R
     }
     // 4) Desanexar al inquilino (por customerId, por bauleraCodigo y por storageRoomId) + borrar
     //    los datos de inquilino de la baulera + marcarla disponible. Adiós fichas fantasma.
+    // REGISTRO DE BAJAS (16/12/2026): liberar es dar la baja y recibir la baulera. Si ya había una
+    // baja pedida para esta baulera, se completa esa. Va ANTES de borrar al inquilino.
+    if (room['status'] === 'occupied') {
+      await registrarBajaSinFrenar({ roomId, room, ventaId: reserva?.id || null, pedidaPor: 'empresa', origen: 'liberar_baulera', operador: String((req as unknown as { email?: string }).email || 'admin'), entregada: true });
+    }
     const customersDesanexados = await desanexarInquilinoDeBaulera(roomRef, room);
 
     await logAudit({

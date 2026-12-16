@@ -12,6 +12,7 @@ import { markDebtPaid, getDebt } from '../../services/debts.service';
 import { invalidateRechazadosCache } from '../admin/pricing';
 import { programarBaja } from '../../services/bajas.service';
 import { procesarResuscripcion } from '../../services/pagoPendiente.service';
+import { registrarBajaSinFrenar } from '../../services/registroBajas.service';
 import { Reservation } from '../../models/reservation.model';
 
 export const mpWebhookRouter = Router();
@@ -409,6 +410,14 @@ async function processWebhook(body: Record<string, unknown>): Promise<void> {
     if (reservation.status === 'active') {
       try { ocupaHasta = await programarBaja(reservation); }
       catch (e) { console.warn('[mp-webhook] no se pudo programar la baja (libero ahora)', e); }
+    }
+    // REGISTRO DE BAJAS (16/12/2026): la baja que pide el cliente desde Mercado Pago queda asentada.
+    if (reservation.status === 'active' && reservation.storageRoomId) {
+      await registrarBajaSinFrenar({
+        roomId: reservation.storageRoomId, venta: reservation as unknown as Record<string, unknown>,
+        pedidaPor: cancelledBy === 'admin' ? 'empresa' : 'cliente', origen: 'mercado_pago',
+        operador: cancelledBy === 'admin' ? 'admin' : 'cliente (Mercado Pago)', ocupaHasta,
+      });
     }
     // Liberar la baulera para que vuelva a estar disponible.
     if (reservation.storageRoomId && !ocupaHasta) {

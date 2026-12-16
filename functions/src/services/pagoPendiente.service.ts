@@ -6,6 +6,7 @@ import { getOrCreateAlignedPlan } from './planCatalog.service';
 import { cancelPlan, cancelSubscription, getSubscriptionStatus, searchSubscriptionsCached, setPreapprovalExternalReference, invalidateSubsCache, invalidatePlansCache } from './mercadopago.service';
 import { matarPlanSeguro, venceLink, HORAS_LINK } from './vencimientoLinks.service';
 import { canon, codigoDeRef } from '../utils/bauleraCode';
+import { anularBajaAbierta } from './registroBajas.service';
 
 // OCUPADA · PAGO PENDIENTE y RE-SUSCRIPCIÓN (02/12/2026, pedido Augusto — caso A0-011).
 // Problema: una persona que sigue adentro de la baulera pero se quedó sin débito (se le cayó la
@@ -146,6 +147,8 @@ export async function marcarAlDia(roomId: string, actor: string, nota = ''): Pro
   });
   const baulera = codigoDe(antes);
   await logAudit({ actor, via: 'admin', action: 'pago_pendiente_resuelto', entity: 'storageRoom', entityId: roomId, detail: { baulera, desde: antes['pagoPendienteDesde'] || null, motivo: antes['pagoPendienteMotivo'] || null, nota: String(nota || '').slice(0, 200), como: 'a mano' } });
+  // Regularizó y sigue alquilando: si tenía una baja pedida, queda anulada en el registro.
+  await anularBajaAbierta(roomId, 'regularizó el pago y sigue alquilando', actor);
   return { baulera };
 }
 
@@ -280,6 +283,8 @@ export async function procesarResuscripcion(preapprovalId: string, det: { status
     return true;
   });
   if (!hecha) return true;
+  // Si tenía una baja pedida y volvió a adherirse, esa baja queda anulada en el registro.
+  await anularBajaAbierta(roomRef.id, 'el cliente volvió a adherir el débito automático', det.payerEmail || 'cliente');
 
   // 5) El link ya se usó: se cierra para que nadie más pueda suscribirse con él.
   if (!det.planId.startsWith('emu-')) await cancelPlan(det.planId).catch((e) => console.warn(`[resuscripcion] no se pudo cerrar el link ${det.planId}`, e));
