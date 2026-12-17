@@ -95,6 +95,16 @@ export interface Estudio {
     pagosLeidos: number; debitos: number; vinculo: Record<Vinculo, number>;
     cuotasSinDebito: number; altasNoConcretadas: number; mesesConError: string[]; cuenta: MpCuenta;
   };
+  diagnostico?: Diagnostico;
+}
+// DIAGNOSTICO (?diag=1): como viene cada pago desde Mercado Pago. Sin nombres ni mails.
+export interface Diagnostico {
+  formas: Array<{ forma: string; n: number }>;
+  abiertas: Array<{
+    baulera: string; mes: string; vence: string; monto: number; vinculo: Vinculo; subs: number;
+    otrasCuotas: Array<{ mes: string; vence: string; monto: number; vinculo: Vinculo; pagada: string | null; via: string | null; intentos: number }>;
+    pagos: Array<{ fecha: string; aprobado: string | null; estado: string; detalle: string; tipo: string; poi: string; monto: number; ref: string; codigoEnRef: boolean; codigoEnDesc: boolean; sub: 'misma' | 'otra' | 'sin'; mismoMail: boolean; esDebito: boolean }>;
+  }>;
 }
 
 const DEBITO_TYPES = new Set(['recurring_payment', 'subscription_payment']);
@@ -189,7 +199,7 @@ export function armarCuotas(intentos: Intento[]): Cuota[] {
 }
 
 // PURO: arma el estudio completo.
-export function armarEstudio(e: EntradaEstudio): Estudio {
+export function armarEstudio(e: EntradaEstudio, diag = false): Estudio {
   const mesHoy = e.hoy.slice(0, 7);
   const hoyIso = mediodia(e.hoy);
   const desde = e.meses[0], hasta = e.meses[e.meses.length - 1];
@@ -314,6 +324,45 @@ export function armarEstudio(e: EntradaEstudio): Estudio {
     return { baulera: room?.space || code || '—', cliente, mes: v.c.mes, monto: v.c.monto, dias: v.dias, estado: v.estado as CasoAbierto['estado'], motivo: motivoLlano(v.c.motivo), intentos: v.c.intentos, sinDebito: v.c.sinDebito, sigueAdentro: v.sigueAdentro };
   });
 
+  // Diagnostico: forma de cada pago leido y, por cada cuota abierta, los pagos relacionados.
+  let diagnostico: Diagnostico | undefined;
+  if (diag) {
+    const subDe = (p: MpPago): string => String(p.point_of_interaction?.transaction_data?.subscription_id || (p.metadata || {})['preapproval_id'] || '');
+    const claseRef = (ref: string): string => (!ref ? 'vacia' : /^DEUDA\b/i.test(ref) ? 'DEUDA' : /^GAP\b/i.test(ref) ? 'GAP' : /^ONETIME\b/i.test(ref) ? 'ONETIME' : codigoDeRef(ref) ? 'baulera' : 'otra');
+    const mios = [...new Map(e.pagos.filter((p) => { const col = String(p.collector_id ?? p.collector?.id ?? ''); return !col || col === e.cuenta.id; }).map((p) => [String(p.id), p])).values()];
+    const formas = new Map<string, number>();
+    for (const p of mios) {
+      const k = [`tipo:${p.operation_type || ''}`, `poi:${p.point_of_interaction?.type || ''}`, `sub:${subDe(p) ? 'si' : 'no'}`, `ref:${claseRef(String(p.external_reference || ''))}`, `desc:${codeOf(String(p.description || '')) ? 'con codigo' : 'sin codigo'}`, `estado:${p.status || ''}`].join(' | ');
+      formas.set(k, (formas.get(k) || 0) + 1);
+    }
+    const DIA = 86400_000;
+    diagnostico = {
+      formas: [...formas.entries()].map(([forma, n]) => ({ forma, n })).sort((a, b) => b.n - a.n),
+      abiertas: abiertas.map((v) => {
+        const code = codigoDe(v.c); const t0 = Date.parse(v.c.vence) - 5 * DIA, t1 = Date.parse(v.c.vence) + 80 * DIA;
+        const rel = mios.filter((p) => {
+          const t = Date.parse(String(p.date_created || p.date_approved || ''));
+          if (!(t >= t0 && t <= t1)) return false;
+          const s = subDe(p);
+          return (!!code && (codigoDeRef(String(p.external_reference || '')) === code || codeOf(String(p.description || '')) === code)) || (!!s && v.c.subIds.includes(s)) || (!!v.c.email && minus(p.payer?.email) === v.c.email);
+        }).sort((a, b) => Date.parse(String(a.date_created || '')) - Date.parse(String(b.date_created || '')));
+        return {
+          baulera: code || '-', mes: v.c.mes, vence: v.c.vence, monto: v.c.monto, vinculo: v.c.vinculo, subs: v.c.subIds.length,
+          otrasCuotas: cuotas.filter((c) => c !== v.c && !!code && codigoDe(c) === code && Math.abs(Date.parse(c.vence) - Date.parse(v.c.vence)) <= 45 * DIA).map((c) => ({ mes: c.mes, vence: c.vence, monto: c.monto, vinculo: c.vinculo, pagada: c.pagada, via: c.via, intentos: c.intentos })),
+          pagos: rel.map((p) => {
+            const s = subDe(p); const ref = String(p.external_reference || '');
+            return {
+              fecha: String(p.date_created || ''), aprobado: p.date_approved ? String(p.date_approved) : null, estado: String(p.status || ''), detalle: String(p.status_detail || ''),
+              tipo: String(p.operation_type || ''), poi: String(p.point_of_interaction?.type || ''), monto: Number(p.transaction_amount) || 0,
+              ref: claseRef(ref), codigoEnRef: !!code && codigoDeRef(ref) === code, codigoEnDesc: !!code && codeOf(String(p.description || '')) === code,
+              sub: !s ? 'sin' : v.c.subIds.includes(s) ? 'misma' : 'otra', mismoMail: !!v.c.email && minus(p.payer?.email) === v.c.email, esDebito: !!aIntento(p, e.cuenta.id),
+            };
+          }),
+        };
+      }),
+    };
+  }
+
   const porCliente = new Map<string, number>();
   const clientes = new Set<string>();
   for (const v of enVentana) { clientes.add(v.c.clave); if (v.estado !== 'primer_intento') porCliente.set(v.c.clave, (porCliente.get(v.c.clave) || 0) + 1); }
@@ -359,6 +408,7 @@ export function armarEstudio(e: EntradaEstudio): Estudio {
       cuotasSinDebito: enVentana.filter((v) => v.c.sinDebito).length, altasNoConcretadas: altasNoConcretadas.filter((c) => c.mes >= desde && c.mes <= hasta).length,
       mesesConError: e.mesesConError, cuenta: e.cuenta,
     },
+    ...(diagnostico ? { diagnostico } : {}),
   };
 }
 
@@ -393,7 +443,7 @@ async function pagosDelMes(mes: string, mesHoy: string, forzar: boolean): Promis
 }
 
 export const MESES_MAX = 24;
-export async function leerEstudio(cantidadMeses: number, hoy: string, forzar = false): Promise<Estudio & { at: string }> {
+export async function leerEstudio(cantidadMeses: number, hoy: string, forzar = false, diag = false): Promise<Estudio & { at: string }> {
   const mesHoy = hoy.slice(0, 7);
   const n = Math.min(MESES_MAX, Math.max(1, Math.floor(cantidadMeses) || 12));
   const meses = Array.from({ length: n }, (_, k) => sigMes(mesHoy, k - (n - 1)));
@@ -418,6 +468,6 @@ export async function leerEstudio(cantidadMeses: number, hoy: string, forzar = f
   const transferencias: TransferEst[] = transfS.docs.map((d) => d.data()).filter((x) => x['status'] === 'approved').map((x) => ({ bauleraCodigo: String(x['bauleraCodigo'] || ''), periods: Array.isArray(x['periods']) ? x['periods'].map(String) : [String(x['period'] || '')], paidOn: String(x['paidOn'] || '') })).filter((t) => /^\d{4}-\d{2}-\d{2}$/.test(t.paidOn));
   const reservas: ReservaEst[] = resS.docs.map((d) => { const x = d.data(); return { id: d.id, status: String(x['status'] || ''), mpPreapprovalId: String(x['mpPreapprovalId'] || ''), bauleraCodigo: String(x['bauleraCodigo'] || ''), customerName: String(x['customerName'] || ''), customerEmail: String(x['customerEmail'] || '') }; });
   const rooms: RoomEst[] = roomsS.docs.map((d) => { const x = d.data(); return { id: d.id, space: String(x['space'] || x['name'] || d.id), status: String(x['status'] || ''), price: x['price'] as number | string, priceOverride: (x['priceOverride'] ?? null) as number | string | null, tenantEmail: String(x['tenantEmail'] || ''), currentTenant: String(x['currentTenant'] || ''), reservationId: String(x['reservationId'] || ''), assignedAt: texto(x['assignedAt']), pagoPendiente: x['pagoPendiente'] === true, pagoPendienteDesde: texto(x['pagoPendienteDesde']) || null }; });
-  const estudio = armarEstudio({ hoy, meses, mesesConError: mesesConError.filter((m) => meses.includes(m)).sort(), pagos, cuenta, deudas, transferencias, reservas, rooms });
+  const estudio = armarEstudio({ hoy, meses, mesesConError: mesesConError.filter((m) => meses.includes(m)).sort(), pagos, cuenta, deudas, transferencias, reservas, rooms }, diag);
   return { ...estudio, at: new Date().toISOString() };
 }
