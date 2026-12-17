@@ -9,12 +9,13 @@ let historial: Array<Record<string, unknown>> = [];
 let estadoSub = 'cancelled';
 let pausadas: Array<Record<string, string>> | Error = [];
 let sinLeer: string[] = [];
+let historialSub: Array<Record<string, unknown>> = [];
 let lecturaCaida = false;
 jest.mock('../src/services/mercadopago.service', () => ({
   ...jest.requireActual('../src/services/mercadopago.service'),
   searchSubscriptionsCached: jest.fn(async () => { if (subs instanceof Error) throw subs; return subs; }),
   searchPausedSubscriptionsCached: jest.fn(async () => { if (pausadas instanceof Error) throw pausadas; return pausadas; }),
-  getChargeHistory: jest.fn(async () => { throw new Error('la ficha ya no lee el historial de UNA suscripción'); }),
+  getChargeHistory: jest.fn(async () => historialSub),
   getSubscriptionStatus: jest.fn(async () => estadoSub),
   cancelSubscription: jest.fn(async () => undefined),
   findApprovedPaymentForPeriod: jest.fn(async () => null),
@@ -58,7 +59,7 @@ async function clienteActivo(x: Record<string, unknown> = {}) {
 }
 
 beforeEach(async () => {
-  subs = []; historial = []; estadoSub = 'cancelled'; pausadas = []; sinLeer = []; lecturaCaida = false;
+  subs = []; historial = []; estadoSub = 'cancelled'; pausadas = []; sinLeer = []; lecturaCaida = false; historialSub = [];
   for (const c of COLS) { const s = await db.collection(c).get(); await Promise.all(s.docs.map((d) => d.ref.delete())); }
 });
 
@@ -228,6 +229,25 @@ describe('consulta de la deuda completa', () => {
     expect(m['2026-10']).toBe(247000);
     expect(m['2026-11']).toBe(309000);
     expect(res.body.debito).toBe('paused');
+  });
+  it('alta reciente: el cobro figura solo en el historial de su suscripción → se toma igual (nunca sabe menos que antes)', async () => {
+    await clienteActivo({ mpPreapprovalId: 'pre-1', startDate: '2026-12-01' });
+    subs = [{ id: 'pre-1', status: 'authorized', externalReference: 'MiContainer Baulera A1-007', payerEmail: 'ana@test.com' }];
+    historialSub = [{ period: '2026-12', date: '2026-12-01T10:00:00Z', amount: 0, status: 'approved' }];
+    const res = await request(app).get('/r/deuda-completa/r1');
+    expect(res.body).toMatchObject({ estado: 'ok', ultimoPago: '2026-12', debito: 'authorized' });
+    expect(res.body.meses.map((x: { periodo: string }) => x.periodo).filter((p: string) => p <= '2026-12')).toEqual([]);
+  });
+  it('las dos fuentes se suman: lo que cobró una u otra está pago; el rechazo vale si nadie lo cobró', async () => {
+    await clienteActivo({ mpPreapprovalId: 'pre-1' });
+    pausadas = [{ id: 'pre-1', status: 'paused', externalReference: 'MiContainer Baulera A1-007', payerEmail: 'ana@test.com' }];
+    historialSub = [{ period: '2026-09', date: '2026-09-01T10:00:00Z', amount: 291000, status: 'rejected' }, { period: '2026-10', date: '2026-10-01T10:00:00Z', amount: 309000, status: 'rejected' }];
+    historial = [{ period: '2026-08', date: '2026-08-01T10:00:00Z', amount: 291000, status: 'approved' }, { period: '2026-09', date: '2026-09-06T10:00:00Z', amount: 291000, status: 'approved' }]; // septiembre lo pagó a mano
+    const res = await request(app).get('/r/deuda-completa/r1');
+    const p = res.body.meses.map((x: { periodo: string }) => x.periodo);
+    expect(p).not.toContain('2026-09');
+    expect(p).toContain('2026-10');
+    expect(res.body.ultimoPago).toBe('2026-09');
   });
   it('si la lectura de pagos quedó incompleta o cayó, no calcula (ni «debe todo» ni «no debe»)', async () => {
     await clienteActivo();

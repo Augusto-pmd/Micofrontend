@@ -5,7 +5,7 @@ import * as admin from 'firebase-admin';
 import * as crypto from 'crypto';
 import { assignRoomForReservation, holdRoomForReservation } from '../../services/assignment.service';
 import { getReservation, createReservation, updateReservation, getReservationByMpPreapprovalId, getReservationByBauleraCodigo } from '../../models/reservation.model';
-import { createSubscription, createCheckoutPreference, createDebtPreference, cancelSubscription, cancelPlan, expirePreference, getSubscriptionStatus, invalidateSubsCache, searchSubscriptionsCached, searchPlans, invalidatePlansCache, getPreapprovalDetail, setPreapprovalExternalReference, updateSubscriptionAmount, findApprovedPaymentForPeriod, searchPausedSubscriptionsCached, MpSubscription } from '../../services/mercadopago.service';
+import { createSubscription, createCheckoutPreference, createDebtPreference, cancelSubscription, cancelPlan, expirePreference, getSubscriptionStatus, invalidateSubsCache, searchSubscriptionsCached, searchPlans, invalidatePlansCache, getPreapprovalDetail, setPreapprovalExternalReference, updateSubscriptionAmount, findApprovedPaymentForPeriod, getChargeHistory, searchPausedSubscriptionsCached, MpSubscription } from '../../services/mercadopago.service';
 import { historialDeDebitos } from '../../services/morosidad.service';
 import { getOrCreateAlignedPlan } from '../../services/planCatalog.service';
 import { resolveSaleUid, customerNormFields } from '../../services/customerMatch.service';
@@ -1079,10 +1079,14 @@ adminReservationsRouter.get('/deuda-completa/:roomId', requireAuth, async (req, 
     const emailInq = String(room['tenantEmail'] || reserva?.customerEmail || cust?.['email'] || '').trim().toLowerCase();
 
     // Mercado Pago es la fuente de los cobros: si no responde, NO se calcula (ni "debe todo" ni "no debe").
-    // LOS COBROS salen de la misma lectura que el estudio de morosidad: todos los pagos reales de la
-    // baulera y de este ocupante (17/12/2026). Antes se leía el historial de UNA suscripción, y la
-    // lista de suscripciones no trae las PAUSADAS: a quien Mercado Pago le pausaba el débito por
-    // falta de pago, la ficha lo dejaba sin historial (pedía meses ya cobrados, o no mostraba deuda).
+    // LOS COBROS salen de DOS fuentes que se suman (17/12/2026):
+    //  (1) la lectura del estudio de morosidad: todos los pagos reales de la baulera y de este
+    //      ocupante (débitos de cualquier suscripción suya, pagos manuales, links armados a mano);
+    //  (2) el historial de SU suscripción, si se la encuentra (único lugar donde figura el primer
+    //      mes sin cargo de un alta reciente).
+    // Antes había solo (2), y la lista de suscripciones no trae las PAUSADAS: a quien Mercado Pago le
+    // pausaba el débito por falta de pago, la ficha lo dejaba sin historial (pedía meses ya cobrados,
+    // o no mostraba deuda). Un mes cobrado en cualquiera de las dos está pago.
     let subs: MpSubscription[];
     let lectura: Awaited<ReturnType<typeof historialDeDebitos>>;
     try {
@@ -1099,7 +1103,7 @@ adminReservationsRouter.get('/deuda-completa/:roomId', requireAuth, async (req, 
     const cancelada = delCodigo.filter((s) => s.status === 'cancelled' && !!emailInq && s.payerEmail.trim().toLowerCase() === emailInq)
       .sort((a, b) => String(b.lastModified || '').localeCompare(String(a.lastModified || '')))[0];
     const sub = porVenta || viva || cancelada || null;
-    const historial = lectura.porBaulera.get(canon(code)) || [];
+    const historial = [...(lectura.porBaulera.get(canon(code)) || []), ...(sub ? await getChargeHistory(sub.id) : [])];
 
     const [deudas, transferidos, tablas] = await Promise.all([debtsByBaulera(), transferPeriodsByBaulera(), loadTablas(String(room['branchId'] || 'nordelta'))]);
     const est = deudas.get(code.trim().toUpperCase());
