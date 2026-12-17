@@ -212,7 +212,17 @@ describe('pagos que no son el débito automático', () => {
     expect(mesDe(e, '2026-10')).toMatchObject({ cuotas: 1, sinPagar: 0 });
     expect(e.totales.porLink).toBe(1);
   });
-  it('ese link no paga dos cuotas, ni una que no sea de fin o principio de mes', () => {
+  it('el link del mes anterior no paga la cuota debitada a principio de mes (caso real: había otro link pendiente por ese mes)', () => {
+    const e = armarEstudio(entrada({ pagos: [ok('2026-10-01'), rech('2026-12-01'), rech('2026-12-04')], deudas: [deuda({ periodo: '2026-11', paidAt: '2026-12-01T12:27:00.000Z' })] }));
+    expect(mesDe(e, '2026-12').sinPagar).toBe(1);
+  });
+  it('ni el del mes siguiente si es por otro importe', () => {
+    const e = armarEstudio(entrada({ pagos: [rech('2026-10-31')], deudas: [deuda({ monto: 80000 })] }));
+    expect(mesDe(e, '2026-10').sinPagar).toBe(1);
+    const igual = armarEstudio(entrada({ pagos: [rech('2026-10-31')], deudas: [deuda({ monto: 100000 })] }));
+    expect(mesDe(igual, '2026-10').sinPagar).toBe(0);
+  });
+  it('ese link no paga dos cuotas, ni una que no sea de fin de mes', () => {
     const dos = armarEstudio(entrada({ pagos: [rech('2026-10-31'), rech('2026-11-30')], deudas: [deuda()] }));
     expect(dos.abierta.cantidad).toBe(1);
     const medio = armarEstudio(entrada({ pagos: [rech('2026-10-15')], deudas: [deuda()] }));

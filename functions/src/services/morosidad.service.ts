@@ -18,7 +18,8 @@ import { MpPay, MpCuenta, mesAR, buscarCreados, miCuenta } from './mpPayments.se
 //    mano). El pago manual de la suscripción trae otro tipo de operación pero la misma suscripción:
 //    se toma como un intento más de la cuota.
 //  - Un débito de fin de mes cobra el mes que empieza: el link de deuda puede estar cargado con el
-//    mes de al lado. Se acepta solo si la cuota venció del 25 en adelante o hasta el 5.
+//    mes siguiente. Se acepta solo si la cuota venció del 25 en adelante y el link es por el mismo
+//    importe. Nunca hacia atrás: el link del mes anterior no paga una cuota de principio de mes.
 //  - Las bauleras «ocupada · pago pendiente» suman los meses que deben aunque Mercado Pago ya no
 //    intente cobrarlos (si no, los peores casos no se verían).
 //  - Lo impago se separa en: en reintento (Mercado Pago todavía reintenta), en mora (el cliente
@@ -61,7 +62,7 @@ export interface Cuota {
   sinDebito: boolean;
 }
 
-export interface DeudaEst { id: string; tipo: string; status: string; bauleraCodigo: string; reservationId: string; email: string; periodo: string; periodos: string[]; paidAt: string | null }
+export interface DeudaEst { id: string; tipo: string; status: string; bauleraCodigo: string; reservationId: string; email: string; periodo: string; periodos: string[]; paidAt: string | null; monto?: number }
 export interface TransferEst { bauleraCodigo: string; periods: string[]; paidOn: string }
 export interface ReservaEst { id: string; status: string; mpPreapprovalId: string; bauleraCodigo: string; customerName: string; customerEmail: string }
 export interface RoomEst {
@@ -113,6 +114,7 @@ export interface Estudio {
 // DIAGNOSTICO (?diag=1): como viene cada pago desde Mercado Pago. Sin nombres ni mails.
 export interface Diagnostico {
   formas: Array<{ forma: string; n: number }>;
+  porOtraVia: Array<{ baulera: string; mes: string; vence: string; monto: number; pagada: string; via: string }>;
   abiertas: Array<{
     baulera: string; mes: string; vence: string; monto: number; vinculo: Vinculo; subs: number;
     otrasCuotas: Array<{ mes: string; vence: string; monto: number; vinculo: Vinculo; pagada: string | null; via: string | null; intentos: number }>;
@@ -259,12 +261,13 @@ export function armarEstudio(e: EntradaEstudio, diag = false): Estudio {
     const ti = e.transferencias.findIndex((x, k) => !!code && canon(x.bauleraCodigo) === code && x.periods.includes(c.mes) && !usados.has(`t:${k}|${c.mes}`));
     if (ti >= 0) { usados.add(`t:${ti}|${c.mes}`); c.pagada = mediodia(e.transferencias[ti].paidOn); c.via = 'transferencia'; }
   }
-  // El link quedó cargado con el mes de al lado (el débito del 31 cobra el mes que empieza).
+  // El link quedó cargado con el mes siguiente (el débito del 31 cobra el mes que empieza). Solo
+  // hacia adelante y por el mismo importe.
   for (const c of impagasPorFecha()) {
-    const dia = Number(diaAR(c.vence).slice(8, 10));
-    const lado = dia >= 25 ? sigMes(c.mes) : dia <= 5 ? sigMes(c.mes, -1) : '';
-    if (!lado) continue;
-    const d = e.deudas.find((x) => deudaDe(x, c) && periodosDe(x).includes(lado) && !usados.has(`d:${x.id}|${lado}`));
+    if (Number(diaAR(c.vence).slice(8, 10)) < 25) continue;
+    const lado = sigMes(c.mes);
+    const d = e.deudas.find((x) => deudaDe(x, c) && periodosDe(x).includes(lado) && !usados.has(`d:${x.id}|${lado}`)
+      && (!(Number(x.monto) > 0) || Math.abs(Number(x.monto) - c.monto) <= c.monto * 0.01));
     if (d) { usados.add(`d:${d.id}|${lado}`); c.pagada = String(d.paidAt); c.via = 'link'; }
   }
   // Otro pago de Mercado Pago que nombra la baulera y es por el mismo importe (un link armado a
@@ -399,6 +402,7 @@ export function armarEstudio(e: EntradaEstudio, diag = false): Estudio {
     const DIA = 86400_000;
     diagnostico = {
       formas: [...formas.entries()].map(([forma, n]) => ({ forma, n })).sort((a, b) => b.n - a.n),
+      porOtraVia: cuotas.filter((c) => !!c.pagada && c.via !== 'debito').map((c) => ({ baulera: codigoDe(c) || '-', mes: c.mes, vence: c.vence, monto: c.monto, pagada: String(c.pagada), via: String(c.via) })),
       abiertas: abiertas.map((v) => {
         const code = codigoDe(v.c); const t0 = Date.parse(v.c.vence) - 5 * DIA, t1 = Date.parse(v.c.vence) + 80 * DIA;
         const rel = mios.filter((p) => {
@@ -525,7 +529,7 @@ export async function leerEstudio(cantidadMeses: number, hoy: string, forzar = f
     db.collection('debts').get(), db.collection('payments').where('type', '==', 'transfer').get(),
     db.collection('reservations').get(), db.collection('storageRooms').get(),
   ]);
-  const deudas: DeudaEst[] = debtsS.docs.map((d) => { const x = d.data(); return { id: d.id, tipo: String(x['tipo'] || ''), status: String(x['status'] || ''), bauleraCodigo: String(x['bauleraCodigo'] || ''), reservationId: String(x['reservationId'] || ''), email: String(x['email'] || ''), periodo: String(x['periodo'] || ''), periodos: Array.isArray(x['periodos']) ? x['periodos'].map(String) : [], paidAt: texto(x['paidAt']) || null }; });
+  const deudas: DeudaEst[] = debtsS.docs.map((d) => { const x = d.data(); return { id: d.id, tipo: String(x['tipo'] || ''), status: String(x['status'] || ''), bauleraCodigo: String(x['bauleraCodigo'] || ''), reservationId: String(x['reservationId'] || ''), email: String(x['email'] || ''), periodo: String(x['periodo'] || ''), periodos: Array.isArray(x['periodos']) ? x['periodos'].map(String) : [], paidAt: texto(x['paidAt']) || null, monto: Number(x['monto']) || 0 }; });
   const transferencias: TransferEst[] = transfS.docs.map((d) => d.data()).filter((x) => x['status'] === 'approved').map((x) => ({ bauleraCodigo: String(x['bauleraCodigo'] || ''), periods: Array.isArray(x['periods']) ? x['periods'].map(String) : [String(x['period'] || '')], paidOn: String(x['paidOn'] || '') })).filter((t) => /^\d{4}-\d{2}-\d{2}$/.test(t.paidOn));
   const reservas: ReservaEst[] = resS.docs.map((d) => { const x = d.data(); return { id: d.id, status: String(x['status'] || ''), mpPreapprovalId: String(x['mpPreapprovalId'] || ''), bauleraCodigo: String(x['bauleraCodigo'] || ''), customerName: String(x['customerName'] || ''), customerEmail: String(x['customerEmail'] || '') }; });
   const rooms: RoomEst[] = roomsS.docs.map((d) => { const x = d.data(); return { id: d.id, space: String(x['space'] || x['name'] || d.id), status: String(x['status'] || ''), price: x['price'] as number | string, priceOverride: (x['priceOverride'] ?? null) as number | string | null, tenantEmail: String(x['tenantEmail'] || ''), currentTenant: String(x['currentTenant'] || ''), reservationId: String(x['reservationId'] || ''), assignedAt: texto(x['assignedAt']), pagoPendiente: x['pagoPendiente'] === true, pagoPendienteDesde: texto(x['pagoPendienteDesde']) || null }; });
