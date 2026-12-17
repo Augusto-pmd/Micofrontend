@@ -147,9 +147,47 @@ describe('el estudio', () => {
     expect(e.abierta).toMatchObject({ cantidad: 5, total: 500000, incobrable: 200000 });
     expect(e.abierta.debitoCortado).toEqual([{ baulera: 'Z1-002', desde: '2026-11', mesesSinDebito: 1, estimado: 100000 }]);
   });
-  it('con más de 90 días es incobrable aunque siga adentro', () => {
-    const e = armarEstudio(entrada({ meses: ['2026-08', '2026-09', '2026-10', '2026-11', '2026-12'], pagos: [ok('2026-07-01'), rech('2026-08-01')] }));
-    expect(e.abierta.casos[0]).toMatchObject({ estado: 'incobrable', dias: 137 });
+  it('criterio de Augusto: 4 meses seguidos es mora grave y 6 es moroso incobrable', () => {
+    const MES = ['2026-06', '2026-07', '2026-08', '2026-09', '2026-10', '2026-11', '2026-12'];
+    // k meses seguidos de débito rechazado, terminando en diciembre; el mes anterior se pagó.
+    const con = (k: number) => armarEstudio(entrada({ meses: MES, pagos: [ok(`${MES[MES.length - 1 - k]}-01`), ...MES.slice(-k).map((m) => rech(`${m}-01`))] }));
+    const estados = (k: number) => [...new Set(con(k).abierta.casos.map((c) => c.estado))];
+    expect(estados(3)).toEqual(['en_mora']);
+    expect(estados(4)).toEqual(['mora_grave']);
+    expect(estados(5)).toEqual(['mora_grave']);
+    expect(estados(6)).toEqual(['incobrable']);
+    expect(con(5).abierta.casos.every((c) => c.mesesSeguidos === 5)).toBe(true);
+    expect(con(5).criterio).toMatchObject({ mesesMoraGrave: 4, mesesIncobrable: 6 });
+  });
+  it('la racha se corta con un mes pagado: un mes viejo suelto sigue siendo mora común', () => {
+    const e = armarEstudio(entrada({ meses: ['2026-07', '2026-08', '2026-09', '2026-10', '2026-11', '2026-12'], pagos: [ok('2026-06-01'), rech('2026-07-01'), ok('2026-08-01'), ok('2026-09-01'), rech('2026-10-01'), rech('2026-11-01'), rech('2026-12-01')] }));
+    expect(e.abierta.casos.map((c) => [c.mes, c.estado, c.mesesSeguidos]).sort()).toEqual([['2026-07', 'en_mora', 1], ['2026-10', 'en_mora', 3], ['2026-11', 'en_mora', 3], ['2026-12', 'en_mora', 3]]);
+  });
+  it('quién debe: una fila por baulera con meses, desde cuándo, total y nivel; y el total por nivel', () => {
+    const e = armarEstudio(entrada({
+      meses: ['2026-11', '2026-12'],
+      rooms: [room('Z1-001', { price: 120000 }), room('Z1-002'), room('Z1-003', { status: 'available' })],
+      pagos: [
+        ok('2026-07-01'), rech('2026-08-01'),                                   // Z1-001: agosto rechazado y nunca más un débito → 5 meses
+        ok('2026-10-01', z2), rech('2026-11-01', z2), ok('2026-12-01', z2),     // Z1-002: debe noviembre
+        ok('2026-09-01', { external_reference: 'MiContainer Baulera Z1-003', point_of_interaction: { type: 'SUBSCRIPTIONS', transaction_data: { subscription_id: 'sub-3' } } }),
+        rech('2026-10-01', { external_reference: 'MiContainer Baulera Z1-003', point_of_interaction: { type: 'SUBSCRIPTIONS', transaction_data: { subscription_id: 'sub-3' } } }), // se fue debiendo
+      ],
+    }));
+    expect(e.abierta.deudores).toEqual([
+      { baulera: 'Z1-001', cliente: 'Cliente de prueba', meses: 5, desde: '2026-08', hasta: '2026-12', total: 580000, dias: 137, nivel: 'mora_grave', sigueAdentro: true, mesesSinDebito: 4 },
+      { baulera: 'Z1-002', cliente: 'Cliente de prueba', meses: 1, desde: '2026-11', hasta: '2026-11', total: 100000, dias: 45, nivel: 'en_mora', sigueAdentro: true, mesesSinDebito: 0 },
+      { baulera: 'Z1-003', cliente: 'uno@prueba.test', meses: 1, desde: '2026-10', hasta: '2026-10', total: 100000, dias: 76, nivel: 'incobrable', sigueAdentro: false, mesesSinDebito: 0 },
+    ]);
+    expect(e.abierta.porNivel).toEqual([
+      { nivel: 'incobrable', clientes: 1, cuotas: 1, monto: 100000 },
+      { nivel: 'mora_grave', clientes: 1, cuotas: 5, monto: 580000 },
+      { nivel: 'en_mora', clientes: 1, cuotas: 1, monto: 100000 },
+      { nivel: 'en_reintento', clientes: 0, cuotas: 0, monto: 0 },
+    ]);
+    // La deuda de hoy no depende del período elegido (acá, noviembre y diciembre).
+    expect(e.abierta).toMatchObject({ cantidad: 7, total: 780000 });
+    expect(e.meses.map((m) => m.sinPagar)).toEqual([2, 1]);
   });
   it('una venta que nunca se concretó no cuenta como mora', () => {
     const e = armarEstudio(entrada({
@@ -272,7 +310,8 @@ describe('débito cortado: Mercado Pago dejó de intentar y la baulera sigue ocu
   });
   it('cada mes siguiente cuenta como una cuota sin pagar, al precio de la ficha', () => {
     const e = cortada();
-    expect(mesDe(e, '2026-11')).toMatchObject({ cuotas: 1, sinPagar: 1, enMora: 1, montoSinPagar: 120000 });
+    // septiembre a diciembre: cuatro meses seguidos → mora grave
+    expect(mesDe(e, '2026-11')).toMatchObject({ cuotas: 1, sinPagar: 1, moraGrave: 1, montoSinPagar: 120000 });
     expect(mesDe(e, '2026-12')).toMatchObject({ cuotas: 1, sinPagar: 1, montoSinPagar: 120000 });
     expect(e.abierta.cantidad).toBe(4);
     expect(e.abierta.total).toBe(440000);

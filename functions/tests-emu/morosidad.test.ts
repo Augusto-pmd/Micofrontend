@@ -57,7 +57,7 @@ describe('GET /admin/morosidad', () => {
     const r = await request(app).get('/m?meses=3');
     expect(r.status).toBe(200);
     expect(r.body.meses.map((m: { mes: string }) => m.mes)).toEqual([mesN(-2), mesN(-1), mesHoy]);
-    expect(lecturas.sort()).toEqual([mesN(-3), mesN(-2), mesN(-1), mesHoy]); // lee un mes más para entender
+    expect(lecturas.sort()).toEqual(Array.from({ length: 13 }, (_, k) => mesN(k - 12))); // siempre lee un año: la deuda de hoy no depende del período
     expect(r.body.meses[0]).toMatchObject({ cuotas: 3, primerIntento: 1, atrasoMismoMes: 2, sinPagar: 0 });
     expect(r.body.meses[1]).toMatchObject({ cuotas: 3, primerIntento: 1, atrasoMismoMes: 1, sinPagar: 1 });
     expect(r.body.totales).toMatchObject({ cuotas: 6, conAtraso: 3, porLink: 1, porTransferencia: 1, sinPagar: 1, montoSinPagar: 200000 });
@@ -90,7 +90,7 @@ describe('GET /admin/morosidad', () => {
   });
 
   it('si Mercado Pago no responde nada, avisa en vez de mostrar ceros', async () => {
-    for (const k of [-3, -2, -1, 0]) porMes[mesN(k)] = new Error('Mercado Pago respondió 500');
+    for (let k = -12; k <= 0; k++) porMes[mesN(k)] = new Error('Mercado Pago respondió 500');
     const r = await request(app).get('/m?meses=3');
     expect(r.status).toBe(502);
     expect(r.body.error).toMatch(/Mercado Pago no responde/);

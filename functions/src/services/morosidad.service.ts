@@ -24,7 +24,11 @@ import { TablaTarifas, tarifaDelMes, loadTablas } from './deudaCompleta.service'
 //  - Las bauleras «ocupada · pago pendiente» suman los meses que deben aunque Mercado Pago ya no
 //    intente cobrarlos (si no, los peores casos no se verían).
 //  - Lo impago se separa en: en reintento (Mercado Pago todavía reintenta), en mora (el cliente
-//    sigue adentro) e incobrable ESTIMADO (el cliente ya se fue, o pasaron DIAS_INCOBRABLE días).
+//    sigue adentro), mora grave e incobrable. CRITERIO DE AUGUSTO (17/12/2026): por meses SEGUIDOS
+//    adeudados de la misma baulera: MESES_MORA_GRAVE o más = mora grave; MESES_INCOBRABLE o más =
+//    moroso incobrable. El que ya se fue debiendo también es incobrable.
+//  - LA DEUDA DE HOY (abierta, quién debe) no depende del período elegido: sale de todo lo leído,
+//    y siempre se lee por lo menos un año.
 //  - Una suscripción que nunca cobró nada y cuyo titular no ocupa hoy es una venta que no se
 //    concretó: no es mora y se informa aparte.
 //  - MESES SIN DÉBITO (caso A1-007, 17/12/2026): mismo criterio que la «Deuda completa» de la
@@ -40,7 +44,10 @@ import { TablaTarifas, tarifaDelMes, loadTablas } from './deudaCompleta.service'
 // Qué NO ve: pagos hechos por fuera de Mercado Pago (efectivo) o que no nombran la baulera.
 export const DIAS_MISMA_CUOTA = 20;
 export const DIAS_REINTENTO = 12;
-export const DIAS_INCOBRABLE = 90;
+export const DIAS_INCOBRABLE = 90;     // solo para los tramos de antigüedad; el nivel va por meses seguidos
+export const MESES_MORA_GRAVE = 4;
+export const MESES_INCOBRABLE = 6;
+export const MESES_LEIDOS_MIN = 12;
 export const DIAS_OTRO_PAGO = 120;   // hasta cuándo un pago a mano puede ser de una cuota vieja
 export const DIAS_DEBITO_CORTADO = 35; // sin intentos nuevos después de este plazo, el débito se cortó
 
@@ -60,7 +67,8 @@ export interface Intento {
   estado: 'aprobado' | 'rechazado' | 'pendiente';
   motivo: string; monto: number; email: string; pagador: string; baulera: string; subId: string;
 }
-export type EstadoCuota = 'primer_intento' | 'con_atraso' | 'en_reintento' | 'en_mora' | 'incobrable';
+export type EstadoCuota = 'primer_intento' | 'con_atraso' | 'en_reintento' | 'en_mora' | 'mora_grave' | 'incobrable';
+export type Nivel = 'en_reintento' | 'en_mora' | 'mora_grave' | 'incobrable';
 export interface Cuota {
   clave: string; vinculo: Vinculo;
   mes: string; vence: string; monto: number;
@@ -90,17 +98,22 @@ export interface MesEstudio {
   mes: string; parcial: boolean; error: boolean;
   cuotas: number; monto: number;
   primerIntento: number; atrasoMismoMes: number; atrasoMesSiguiente: number; atrasoDespues: number;
-  sinPagar: number; enReintento: number; enMora: number; incobrable: number;
+  sinPagar: number; enReintento: number; enMora: number; moraGrave: number; incobrable: number;
   montoSinPagar: number; montoIncobrable: number;
   pctNoATermino: number | null; pctSinCobrar: number | null; demoraMediana: number | null;
 }
 export interface CasoAbierto {
   baulera: string; cliente: string; mes: string; monto: number; dias: number;
-  estado: 'en_reintento' | 'en_mora' | 'incobrable'; motivo: string; intentos: number; sinDebito: boolean; sigueAdentro: boolean | null;
+  estado: Nivel; motivo: string; intentos: number; sinDebito: boolean; sigueAdentro: boolean | null; mesesSeguidos: number;
+}
+// QUIÉN DEBE: una fila por baulera (y por ocupante: el que se fue va aparte del que está).
+export interface Deudor {
+  baulera: string; cliente: string; meses: number; desde: string; hasta: string; total: number; dias: number;
+  nivel: Nivel; sigueAdentro: boolean | null; mesesSinDebito: number;
 }
 export interface Estudio {
   hoy: string; desde: string; hasta: string;
-  criterio: { diasReintento: number; diasIncobrable: number; diasMismaCuota: number };
+  criterio: { diasReintento: number; diasIncobrable: number; diasMismaCuota: number; mesesMoraGrave: number; mesesIncobrable: number };
   ocupacion: { ocupadas: number; habilitadas: number; bloqueadas: number; total: number; pct: number | null; pctSobreTotal: number | null; pagoPendiente: number };
   totales: {
     meses: number; cuotas: number; monto: number; primerIntento: number; conAtraso: number; porLink: number; porTransferencia: number; porOtroPago: number;
@@ -111,7 +124,8 @@ export interface Estudio {
   demoras: { casos: number; mediana: number | null; promedio: number | null; tramos: Array<{ tramo: string; n: number }> };
   motivos: Array<{ motivo: string; n: number }>;
   abierta: {
-    cantidad: number; total: number; enReintento: number; enMora: number; incobrable: number; tramos: Array<{ tramo: string; n: number; monto: number }>; casos: CasoAbierto[];
+    cantidad: number; total: number; enReintento: number; enMora: number; moraGrave: number; incobrable: number; tramos: Array<{ tramo: string; n: number; monto: number }>; casos: CasoAbierto[];
+    deudores: Deudor[]; porNivel: Array<{ nivel: Nivel; clientes: number; cuotas: number; monto: number }>;
     debitoCortado: Array<{ baulera: string; desde: string; mesesSinDebito: number; estimado: number }>;
   };
   reincidencia: { clientes: number; conAtraso: number; reincidentes: number; pctDeLosAtrasos: number | null };
@@ -371,7 +385,7 @@ export function armarEstudio(e: EntradaEstudio, diag = false): Estudio {
     const fuera = new Set(cortadas.flatMap((x) => x.cuotas).filter((c) => c.via === 'transferencia'));
     if (fuera.size) cuotas.splice(0, cuotas.length, ...cuotas.filter((c) => !fuera.has(c)));
   }
-  const debitoCortado = cortadas.map((x) => { const imp = x.cuotas.filter((c) => !c.pagada && c.mes >= desde && c.mes <= hasta); return { baulera: x.baulera, desde: x.desde, mesesSinDebito: imp.length, estimado: r2(imp.reduce((s, c) => s + c.monto, 0)) }; })
+  const debitoCortado = cortadas.map((x) => { const imp = x.cuotas.filter((c) => !c.pagada); return { baulera: x.baulera, desde: x.desde, mesesSinDebito: imp.length, estimado: r2(imp.reduce((s, c) => s + c.monto, 0)) }; })
     .filter((x) => x.mesesSinDebito > 0).sort((a, b) => b.estimado - a.estimado || a.baulera.localeCompare(b.baulera));
   // Ocupadas que el estudio no ve: sin ningún débito propio ni transferencia en lo leído.
   const conTransferencia = new Set(e.transferencias.map((x) => canon(x.bauleraCodigo)));
@@ -380,11 +394,25 @@ export function armarEstudio(e: EntradaEstudio, diag = false): Estudio {
   const altasNoConcretadas = cuotas.filter(noConcretada);
   const validas = cuotas.filter((c) => !altasNoConcretadas.includes(c));
 
-  const estadoDe = (c: Cuota): { estado: EstadoCuota; dias: number; sigueAdentro: boolean | null } => {
-    if (c.pagada) return { estado: c.rechazos === 0 && c.via === 'debito' ? 'primer_intento' : 'con_atraso', dias: Math.max(0, diasEntre(c.vence, c.pagada)), sigueAdentro: null };
+  // Racha: meses SEGUIDOS sin pagar de la misma baulera y el mismo ocupante.
+  const impagosDe = new Map<string, Set<string>>();
+  const llaveRacha = (c: Cuota): string => codigoDe(c) || c.clave;
+  for (const c of validas) { if (c.pagada || sigue(c) === false) continue; const k = llaveRacha(c); impagosDe.set(k, (impagosDe.get(k) || new Set<string>()).add(c.mes)); }
+  const rachaDe = (c: Cuota): number => {
+    const s = impagosDe.get(llaveRacha(c)); if (!s || !s.has(c.mes)) return 1;
+    let n = 1;
+    for (let m = sigMes(c.mes, -1); s.has(m); m = sigMes(m, -1)) n++;
+    for (let m = sigMes(c.mes); s.has(m); m = sigMes(m)) n++;
+    return n;
+  };
+  const estadoDe = (c: Cuota): { estado: EstadoCuota; dias: number; sigueAdentro: boolean | null; racha: number } => {
+    if (c.pagada) return { estado: c.rechazos === 0 && c.via === 'debito' ? 'primer_intento' : 'con_atraso', dias: Math.max(0, diasEntre(c.vence, c.pagada)), sigueAdentro: null, racha: 0 };
     const dias = Math.max(0, diasEntre(c.vence, hoyIso)); const s = sigue(c);
-    if (s === false || dias >= DIAS_INCOBRABLE) return { estado: 'incobrable', dias, sigueAdentro: s };
-    return { estado: !c.sinDebito && dias <= DIAS_REINTENTO ? 'en_reintento' : 'en_mora', dias, sigueAdentro: s };
+    if (s === false) return { estado: 'incobrable', dias, sigueAdentro: s, racha: 1 };
+    const racha = rachaDe(c);
+    if (racha >= MESES_INCOBRABLE) return { estado: 'incobrable', dias, sigueAdentro: s, racha };
+    if (racha >= MESES_MORA_GRAVE) return { estado: 'mora_grave', dias, sigueAdentro: s, racha };
+    return { estado: !c.sinDebito && dias <= DIAS_REINTENTO ? 'en_reintento' : 'en_mora', dias, sigueAdentro: s, racha };
   };
   const vistas = validas.map((c) => ({ c, ...estadoDe(c) }));
   const enVentana = vistas.filter((v) => v.c.mes >= desde && v.c.mes <= hasta);
@@ -405,6 +433,7 @@ export function armarEstudio(e: EntradaEstudio, diag = false): Estudio {
       sinPagar: impagas.length,
       enReintento: impagas.filter((v) => v.estado === 'en_reintento').length,
       enMora: impagas.filter((v) => v.estado === 'en_mora').length,
+      moraGrave: impagas.filter((v) => v.estado === 'mora_grave').length,
       incobrable: impagas.filter((v) => v.estado === 'incobrable').length,
       montoSinPagar: suma(impagas), montoIncobrable: suma(impagas.filter((v) => v.estado === 'incobrable')),
       pctNoATermino: pct(l.length - primerIntento, l.length), pctSinCobrar: pct(impagas.length, l.length),
@@ -426,14 +455,30 @@ export function armarEstudio(e: EntradaEstudio, diag = false): Estudio {
   const porMotivo = new Map<string, number>();
   for (const v of enVentana) if (v.estado !== 'primer_intento' && v.c.motivo && !v.c.sinDebito) { const k = motivoLlano(v.c.motivo); porMotivo.set(k, (porMotivo.get(k) || 0) + 1); }
 
-  const abiertas = enVentana.filter((v) => !v.c.pagada).sort((a, b) => b.dias - a.dias);
+  // La deuda de hoy sale de TODO lo leído, no solo del período elegido.
+  const abiertas = vistas.filter((v) => !v.c.pagada).sort((a, b) => b.dias - a.dias);
   const TA = [[`Hasta ${DIAS_REINTENTO} días`, 0, DIAS_REINTENTO], [`${DIAS_REINTENTO + 1} a 30 días`, DIAS_REINTENTO + 1, 30], ['31 a 60 días', 31, 60], [`61 a ${DIAS_INCOBRABLE - 1} días`, 61, DIAS_INCOBRABLE - 1], [`${DIAS_INCOBRABLE} días o más`, DIAS_INCOBRABLE, Infinity]] as const;
   const montoDe = (x: typeof abiertas) => r2(x.reduce((s, v) => s + v.c.monto, 0));
   const casos: CasoAbierto[] = abiertas.map((v) => {
     const code = codigoDe(v.c); const room = roomPorCodigo.get(code); const res = reservaDe(v.c);
     const cliente = (v.sigueAdentro !== false && room?.currentTenant) || res?.customerName || v.c.email || '';
-    return { baulera: room?.space || code || '—', cliente, mes: v.c.mes, monto: v.c.monto, dias: v.dias, estado: v.estado as CasoAbierto['estado'], motivo: motivoLlano(v.c.motivo), intentos: v.c.intentos, sinDebito: v.c.sinDebito, sigueAdentro: v.sigueAdentro };
+    return { baulera: room?.space || code || '—', cliente, mes: v.c.mes, monto: v.c.monto, dias: v.dias, estado: v.estado as CasoAbierto['estado'], motivo: motivoLlano(v.c.motivo), intentos: v.c.intentos, sinDebito: v.c.sinDebito, sigueAdentro: v.sigueAdentro, mesesSeguidos: v.racha };
   });
+  // Quién debe: una fila por baulera y ocupante. El nivel es el peor de sus cuotas.
+  const PESO: Record<Nivel, number> = { en_reintento: 0, en_mora: 1, mora_grave: 2, incobrable: 3 };
+  const porDeudor = new Map<string, Deudor & { mesesSet: Set<string> }>();
+  abiertas.forEach((v, k) => {
+    const c = casos[k]; const key = `${llaveRacha(v.c)}|${v.sigueAdentro === false ? 'fue' : 'esta'}`;
+    const d = porDeudor.get(key) || { baulera: c.baulera, cliente: c.cliente, meses: 0, desde: c.mes, hasta: c.mes, total: 0, dias: 0, nivel: c.estado, sigueAdentro: v.sigueAdentro, mesesSinDebito: 0, mesesSet: new Set<string>() };
+    d.mesesSet.add(c.mes); d.meses = d.mesesSet.size; d.total = r2(d.total + c.monto); d.dias = Math.max(d.dias, c.dias);
+    if (c.mes < d.desde) d.desde = c.mes; if (c.mes > d.hasta) d.hasta = c.mes;
+    if (PESO[c.estado] > PESO[d.nivel]) d.nivel = c.estado;
+    if (c.sinDebito) d.mesesSinDebito++;
+    if (!d.cliente && c.cliente) d.cliente = c.cliente;
+    porDeudor.set(key, d);
+  });
+  const deudores: Deudor[] = [...porDeudor.values()].map(({ mesesSet: _m, ...d }) => d).sort((a, b) => b.total - a.total || a.baulera.localeCompare(b.baulera));
+  const porNivel = (['incobrable', 'mora_grave', 'en_mora', 'en_reintento'] as Nivel[]).map((nivel) => { const l = deudores.filter((d) => d.nivel === nivel); return { nivel, clientes: l.length, cuotas: l.reduce((s, d) => s + d.meses, 0), monto: r2(l.reduce((s, d) => s + d.total, 0)) }; });
 
   // Diagnostico: forma de cada pago leido y, por cada cuota abierta, los pagos relacionados.
   let diagnostico: Diagnostico | undefined;
@@ -489,7 +534,7 @@ export function armarEstudio(e: EntradaEstudio, diag = false): Estudio {
 
   return {
     hoy: e.hoy, desde, hasta,
-    criterio: { diasReintento: DIAS_REINTENTO, diasIncobrable: DIAS_INCOBRABLE, diasMismaCuota: DIAS_MISMA_CUOTA },
+    criterio: { diasReintento: DIAS_REINTENTO, diasIncobrable: DIAS_INCOBRABLE, diasMismaCuota: DIAS_MISMA_CUOTA, mesesMoraGrave: MESES_MORA_GRAVE, mesesIncobrable: MESES_INCOBRABLE },
     ocupacion: {
       ocupadas, habilitadas: e.rooms.length - bloqueadas, bloqueadas, total: e.rooms.length,
       pct: pct(ocupadas, e.rooms.length - bloqueadas), pctSobreTotal: pct(ocupadas, e.rooms.length),
@@ -510,9 +555,9 @@ export function armarEstudio(e: EntradaEstudio, diag = false): Estudio {
     motivos: [...porMotivo.entries()].map(([motivo, n]) => ({ motivo, n })).sort((a, b) => b.n - a.n || a.motivo.localeCompare(b.motivo)),
     abierta: {
       cantidad: abiertas.length, total: montoDe(abiertas),
-      enReintento: montoDe(abiertas.filter((v) => v.estado === 'en_reintento')), enMora: montoDe(abiertas.filter((v) => v.estado === 'en_mora')), incobrable: montoDe(abiertas.filter((v) => v.estado === 'incobrable')),
+      enReintento: montoDe(abiertas.filter((v) => v.estado === 'en_reintento')), enMora: montoDe(abiertas.filter((v) => v.estado === 'en_mora')), moraGrave: montoDe(abiertas.filter((v) => v.estado === 'mora_grave')), incobrable: montoDe(abiertas.filter((v) => v.estado === 'incobrable')),
       tramos: TA.map(([tramo, a, b]) => { const x = abiertas.filter((v) => v.dias >= a && v.dias <= b); return { tramo, n: x.length, monto: montoDe(x) }; }),
-      casos, debitoCortado,
+      casos, debitoCortado, deudores, porNivel,
     },
     reincidencia: { clientes: clientes.size, conAtraso: porCliente.size, reincidentes: reinc.length, pctDeLosAtrasos: pct(reinc.reduce((s, n) => s + n, 0), totalAtrasos) },
     calidad: {
@@ -560,7 +605,9 @@ export async function leerEstudio(cantidadMeses: number, hoy: string, forzar = f
   const n = Math.min(MESES_MAX, Math.max(1, Math.floor(cantidadMeses) || 12));
   const meses = Array.from({ length: n }, (_, k) => sigMes(mesHoy, k - (n - 1)));
   // Un mes más hacia atrás: sirve para entender (cuotas que venían de antes), no se informa.
-  const aLeer = [sigMes(meses[0], -1), ...meses];
+  // Para la deuda de hoy se lee siempre por lo menos un año, aunque el período pedido sea más corto.
+  const atras = Math.max(n, MESES_LEIDOS_MIN);
+  const aLeer = Array.from({ length: atras + 1 }, (_, k) => sigMes(mesHoy, k - atras));
   const cuenta = await miCuenta();
   const pagos: MpPago[] = []; const mesesConError: string[] = [];
   const TANDA = 4; // de a pocos meses a la vez, para no saturar a Mercado Pago
@@ -580,6 +627,6 @@ export async function leerEstudio(cantidadMeses: number, hoy: string, forzar = f
   const transferencias: TransferEst[] = transfS.docs.map((d) => d.data()).filter((x) => x['status'] === 'approved').map((x) => ({ bauleraCodigo: String(x['bauleraCodigo'] || ''), periods: Array.isArray(x['periods']) ? x['periods'].map(String) : [String(x['period'] || '')], paidOn: String(x['paidOn'] || '') })).filter((t) => /^\d{4}-\d{2}-\d{2}$/.test(t.paidOn));
   const reservas: ReservaEst[] = resS.docs.map((d) => { const x = d.data(); return { id: d.id, status: String(x['status'] || ''), mpPreapprovalId: String(x['mpPreapprovalId'] || ''), bauleraCodigo: String(x['bauleraCodigo'] || ''), customerName: String(x['customerName'] || ''), customerEmail: String(x['customerEmail'] || ''), paymentMode: String(x['paymentMode'] || '') }; });
   const rooms: RoomEst[] = roomsS.docs.map((d) => { const x = d.data(); return { id: d.id, space: String(x['space'] || x['name'] || d.id), status: String(x['status'] || ''), price: x['price'] as number | string, priceOverride: (x['priceOverride'] ?? null) as number | string | null, tenantEmail: String(x['tenantEmail'] || ''), currentTenant: String(x['currentTenant'] || ''), reservationId: String(x['reservationId'] || ''), assignedAt: texto(x['assignedAt']), pagoPendiente: x['pagoPendiente'] === true, pagoPendienteDesde: texto(x['pagoPendienteDesde']) || null, areaM2: x['areaM2'] as number | string, lockPrice: x['lockPrice'] === true }; });
-  const estudio = armarEstudio({ hoy, meses, mesesConError: mesesConError.filter((m) => meses.includes(m)).sort(), pagos, cuenta, deudas, transferencias, reservas, rooms, tablas }, diag);
+  const estudio = armarEstudio({ hoy, meses, mesesConError: [...mesesConError].sort(), pagos, cuenta, deudas, transferencias, reservas, rooms, tablas }, diag);
   return { ...estudio, at: new Date().toISOString() };
 }
