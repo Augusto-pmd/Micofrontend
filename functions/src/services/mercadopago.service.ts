@@ -659,6 +659,20 @@ export async function searchSubscriptionsCached(ttlMs = 120000): Promise<MpSubsc
   return unique;
 }
 
+// Suscripciones PAUSADAS. Mercado Pago pausa la suscripción cuando agota los reintentos de cobro,
+// o sea: justo las de quienes deben. `searchSubscriptionsCached` no las trae (solo activas y
+// pendientes, a propósito, para el reprice). Quien necesite saber si una baulera tiene el débito
+// pausado (la «Deuda completa» de la ficha) las pide con ésta. Hallazgo 17/12/2026.
+let _pausadasCache: { at: number; data: MpSubscription[] } | null = null;
+export async function searchPausedSubscriptionsCached(ttlMs = 120000): Promise<MpSubscription[]> {
+  const now = Date.now();
+  if (_pausadasCache && (now - _pausadasCache.at) < ttlMs) return _pausadasCache.data;
+  const seen = new Set<string>();
+  const data = (await searchSubscriptions('paused')).filter((s) => !!s.id && !seen.has(s.id) && !!seen.add(s.id));
+  _pausadasCache = { at: now, data };
+  return data;
+}
+
 export interface MpPlan { id: string; reason: string; status: string; amount: number; trial: string; initPoint: string; }
 
 // Lista los planes de suscripcion (preapproval_plan) de la cuenta, con su MONTO REAL

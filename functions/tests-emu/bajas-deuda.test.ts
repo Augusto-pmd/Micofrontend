@@ -7,13 +7,22 @@ delete process.env['MP_WEBHOOK_SECRET'];
 let subs: Array<Record<string, string>> | Error = [];
 let historial: Array<Record<string, unknown>> = [];
 let estadoSub = 'cancelled';
+let pausadas: Array<Record<string, string>> | Error = [];
+let sinLeer: string[] = [];
+let lecturaCaida = false;
 jest.mock('../src/services/mercadopago.service', () => ({
   ...jest.requireActual('../src/services/mercadopago.service'),
   searchSubscriptionsCached: jest.fn(async () => { if (subs instanceof Error) throw subs; return subs; }),
-  getChargeHistory: jest.fn(async () => historial),
+  searchPausedSubscriptionsCached: jest.fn(async () => { if (pausadas instanceof Error) throw pausadas; return pausadas; }),
+  getChargeHistory: jest.fn(async () => { throw new Error('la ficha ya no lee el historial de UNA suscripción'); }),
   getSubscriptionStatus: jest.fn(async () => estadoSub),
   cancelSubscription: jest.fn(async () => undefined),
   findApprovedPaymentForPeriod: jest.fn(async () => null),
+}));
+// Los cobros salen de la misma lectura que el estudio de morosidad (por baulera y ocupante).
+jest.mock('../src/services/morosidad.service', () => ({
+  ...jest.requireActual('../src/services/morosidad.service'),
+  historialDeDebitos: jest.fn(async () => { if (lecturaCaida) throw new Error('Mercado Pago no responde'); return { porBaulera: new Map([['A17', historial]]), mesesConError: sinLeer }; }),
 }));
 jest.mock('../src/services/pricing.service', () => ({
   ...jest.requireActual('../src/services/pricing.service'),
@@ -49,7 +58,7 @@ async function clienteActivo(x: Record<string, unknown> = {}) {
 }
 
 beforeEach(async () => {
-  subs = []; historial = []; estadoSub = 'cancelled';
+  subs = []; historial = []; estadoSub = 'cancelled'; pausadas = []; sinLeer = []; lecturaCaida = false;
   for (const c of COLS) { const s = await db.collection(c).get(); await Promise.all(s.docs.map((d) => d.ref.delete())); }
 });
 
@@ -173,7 +182,8 @@ describe('consulta de la deuda completa', () => {
   });
   it('caso A1-007: lista agosto a diciembre, cada mes a su precio', async () => {
     await clienteActivo({ mpPreapprovalId: 'pre-1' });
-    subs = [{ id: 'pre-1', status: 'paused', externalReference: 'MiContainer Baulera A1-007', payerEmail: 'ana@test.com' }];
+    // Mercado Pago PAUSA la suscripción al agotar los reintentos: la lista común (activas y pendientes) no la trae.
+    pausadas = [{ id: 'pre-1', status: 'paused', externalReference: 'MiContainer Baulera A1-007', payerEmail: 'ana@test.com' }];
     historial = [{ period: '2026-08', date: '2026-08-05T10:00:00Z', amount: 291000, status: 'rejected' }, { period: '2026-07', date: '2026-07-01T10:00:00Z', amount: 259875, status: 'approved' }];
     const res = await request(app).get('/r/deuda-completa/r1');
     expect(res.status).toBe(200);
@@ -195,6 +205,38 @@ describe('consulta de la deuda completa', () => {
     historial = [{ period: '2026-10', date: '2026-10-05T10:00:00Z', amount: 309000, status: 'approved' }];
     const res = await request(app).get('/r/deuda-completa/r1');
     expect(res.body.meses.map((x: { periodo: string }) => x.periodo).filter((p: string) => p < '2026-11')).toEqual([]);
+  });
+  it('caso real A1-001: sin suscripción a la vista, los meses que Mercado Pago sí cobró no se piden', async () => {
+    await clienteActivo({ mpPreapprovalId: 'pre-vieja' });
+    await db.collection('debts').doc('d-ago').set({ bauleraCodigo: 'A1-007', periodo: '2026-08', status: 'paid', monto: 291000, tipo: 'mes_adeudado', sentAt: '2026-08-10' });
+    historial = [{ period: '2026-09', date: '2026-09-07T10:00:00Z', amount: 291000, status: 'approved' }, { period: '2026-10', date: '2026-10-07T10:00:00Z', amount: 309000, status: 'approved' }];
+    const res = await request(app).get('/r/deuda-completa/r1');
+    expect(res.status).toBe(200);
+    expect(res.body.debito).toBeNull();
+    expect(res.body.ultimoPago).toBe('2026-10');
+    expect(res.body.meses.map((x: { periodo: string }) => x.periodo).filter((p: string) => p < '2026-11')).toEqual([]);
+    expect(res.body.meses.map((x: { periodo: string }) => x.periodo)).toContain('2026-11');
+  });
+  it('casos reales A2-048 y A3-054: suscripción pausada con débitos rechazados → hay deuda, no «sin datos»', async () => {
+    await clienteActivo({ mpPreapprovalId: 'pre-1', startDate: '2026-08-03' });
+    pausadas = [{ id: 'pre-1', status: 'paused', externalReference: 'MiContainer Baulera A1-007', payerEmail: 'ana@test.com' }];
+    historial = [{ period: '2026-08', date: '2026-08-03T10:00:00Z', amount: 174374.19, status: 'approved' }, { period: '2026-09', date: '2026-09-01T10:00:00Z', amount: 233000, status: 'rejected' }, { period: '2026-10', date: '2026-10-01T10:00:00Z', amount: 247000, status: 'rejected' }];
+    const res = await request(app).get('/r/deuda-completa/r1');
+    expect(res.body.estado).toBe('ok');
+    const m = Object.fromEntries(res.body.meses.map((x: { periodo: string; monto: number }) => [x.periodo, x.monto]));
+    expect(m['2026-09']).toBe(233000);
+    expect(m['2026-10']).toBe(247000);
+    expect(m['2026-11']).toBe(309000);
+    expect(res.body.debito).toBe('paused');
+  });
+  it('si la lectura de pagos quedó incompleta o cayó, no calcula (ni «debe todo» ni «no debe»)', async () => {
+    await clienteActivo();
+    sinLeer = ['2026-10'];
+    expect((await request(app).get('/r/deuda-completa/r1')).status).toBe(502);
+    sinLeer = []; lecturaCaida = true;
+    expect((await request(app).get('/r/deuda-completa/r1')).status).toBe(502);
+    lecturaCaida = false; pausadas = new Error('caído');
+    expect((await request(app).get('/r/deuda-completa/r1')).status).toBe(502);
   });
   it('si Mercado Pago no responde, no calcula', async () => {
     await clienteActivo();

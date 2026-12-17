@@ -371,3 +371,30 @@ describe('débito cortado: Mercado Pago dejó de intentar y la baulera sigue ocu
     expect(e.abierta.debitoCortado).toEqual([{ baulera: 'Z1-001', desde: '2026-10', mesesSinDebito: 2, estimado: 200000 }]);
   });
 });
+
+describe('historial de cobros por baulera (lo usa «Deuda completa» de la ficha)', () => {
+  const manual = (dia: string) => ok(dia, { operation_type: 'regular_payment', point_of_interaction: undefined, metadata: { preapproval_id: 'sub-1' } });
+  const z4 = { external_reference: 'MiContainer Baulera Z1-004', payer: { id: 7, email: 'viejo@prueba.test' }, point_of_interaction: { type: 'SUBSCRIPTIONS', transaction_data: { subscription_id: 'sub-4' } } };
+  const datos = () => entrada({
+    rooms: [room('Z1-001'), room('Z1-004', { assignedAt: '2026-11-20T12:00:00.000Z', tenantEmail: 'nuevo@prueba.test' })],
+    pagos: [
+      ok('2026-08-01'),                                     // agosto: cobrado
+      rech('2026-09-01'), manual('2026-09-06'),             // septiembre: rebotó y lo pagó a mano
+      rech('2026-10-01'), rech('2026-10-04'),               // octubre: rebotó y quedó impago; después no hubo más débitos
+      ok('2026-09-01', z4), rech('2026-10-01', z4),         // otra baulera: son de un ocupante anterior
+    ],
+  });
+  it('da los cobros reales del ocupante actual: cobrado, pagado a mano y rechazado', () => {
+    const h = armarEstudio(datos(), false, true).historialPorBaulera!;
+    expect(h['Z11'].map((c) => [c.period, c.status, c.amount])).toEqual([['2026-08', 'approved', 100000], ['2026-09', 'approved', 100000], ['2026-10', 'rejected', 100000]]);
+    expect(h['Z11'][2].date.slice(0, 10)).toBe('2026-10-01');
+  });
+  it('no incluye los meses sin débito (los calcula la ficha) ni lo de un ocupante anterior', () => {
+    const h = armarEstudio(datos(), false, true).historialPorBaulera!;
+    expect(h['Z11']).toHaveLength(3);
+    expect(h['Z14']).toBeUndefined();
+  });
+  it('solo se arma si se lo pide', () => {
+    expect(armarEstudio(datos()).historialPorBaulera).toBeUndefined();
+  });
+});

@@ -5,7 +5,8 @@ import * as admin from 'firebase-admin';
 import * as crypto from 'crypto';
 import { assignRoomForReservation, holdRoomForReservation } from '../../services/assignment.service';
 import { getReservation, createReservation, updateReservation, getReservationByMpPreapprovalId, getReservationByBauleraCodigo } from '../../models/reservation.model';
-import { createSubscription, createCheckoutPreference, createDebtPreference, cancelSubscription, cancelPlan, expirePreference, getSubscriptionStatus, invalidateSubsCache, searchSubscriptionsCached, searchPlans, invalidatePlansCache, getPreapprovalDetail, setPreapprovalExternalReference, updateSubscriptionAmount, findApprovedPaymentForPeriod, getChargeHistory } from '../../services/mercadopago.service';
+import { createSubscription, createCheckoutPreference, createDebtPreference, cancelSubscription, cancelPlan, expirePreference, getSubscriptionStatus, invalidateSubsCache, searchSubscriptionsCached, searchPlans, invalidatePlansCache, getPreapprovalDetail, setPreapprovalExternalReference, updateSubscriptionAmount, findApprovedPaymentForPeriod, searchPausedSubscriptionsCached, MpSubscription } from '../../services/mercadopago.service';
+import { historialDeDebitos } from '../../services/morosidad.service';
 import { getOrCreateAlignedPlan } from '../../services/planCatalog.service';
 import { resolveSaleUid, customerNormFields } from '../../services/customerMatch.service';
 import { createDebt, DebtTipo, getPendingDebtByBaulera, getDebt, anularDebt, debtsByBaulera } from '../../services/debts.service';
@@ -1078,9 +1079,18 @@ adminReservationsRouter.get('/deuda-completa/:roomId', requireAuth, async (req, 
     const emailInq = String(room['tenantEmail'] || reserva?.customerEmail || cust?.['email'] || '').trim().toLowerCase();
 
     // Mercado Pago es la fuente de los cobros: si no responde, NO se calcula (ni "debe todo" ni "no debe").
-    let subs: Awaited<ReturnType<typeof searchSubscriptionsCached>>;
-    try { subs = await searchSubscriptionsCached(); }
-    catch { res.status(502).json({ error: 'Mercado Pago no responde: no se puede calcular la deuda ahora. Probá de nuevo en unos minutos.' }); return; }
+    // LOS COBROS salen de la misma lectura que el estudio de morosidad: todos los pagos reales de la
+    // baulera y de este ocupante (17/12/2026). Antes se leía el historial de UNA suscripción, y la
+    // lista de suscripciones no trae las PAUSADAS: a quien Mercado Pago le pausaba el débito por
+    // falta de pago, la ficha lo dejaba sin historial (pedía meses ya cobrados, o no mostraba deuda).
+    let subs: MpSubscription[];
+    let lectura: Awaited<ReturnType<typeof historialDeDebitos>>;
+    try {
+      const [vivas, pausadas, l] = await Promise.all([searchSubscriptionsCached(), searchPausedSubscriptionsCached(), historialDeDebitos(hoyAR())]);
+      subs = [...vivas, ...pausadas.filter((p) => !vivas.some((v) => v.id === p.id))];
+      lectura = l;
+    } catch { res.status(502).json({ error: 'Mercado Pago no responde: no se puede calcular la deuda ahora. Probá de nuevo en unos minutos.' }); return; }
+    if (lectura.mesesConError.length) { res.status(502).json({ error: 'Mercado Pago no respondió para algunos meses: no se puede calcular la deuda ahora. Probá de nuevo en unos minutos.' }); return; }
     const delCodigo = subs.filter((s) => codigoDeRef(s.externalReference) === canon(code));
     const orden = ['authorized', 'paused', 'pending'];
     const porVenta = reserva?.mpPreapprovalId ? subs.find((s) => s.id === reserva.mpPreapprovalId) : undefined;
@@ -1089,7 +1099,7 @@ adminReservationsRouter.get('/deuda-completa/:roomId', requireAuth, async (req, 
     const cancelada = delCodigo.filter((s) => s.status === 'cancelled' && !!emailInq && s.payerEmail.trim().toLowerCase() === emailInq)
       .sort((a, b) => String(b.lastModified || '').localeCompare(String(a.lastModified || '')))[0];
     const sub = porVenta || viva || cancelada || null;
-    const historial = sub ? await getChargeHistory(sub.id) : [];
+    const historial = lectura.porBaulera.get(canon(code)) || [];
 
     const [deudas, transferidos, tablas] = await Promise.all([debtsByBaulera(), transferPeriodsByBaulera(), loadTablas(String(room['branchId'] || 'nordelta'))]);
     const est = deudas.get(code.trim().toUpperCase());

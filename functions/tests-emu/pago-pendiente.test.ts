@@ -15,6 +15,7 @@ let fallaCancelSub = false;
 jest.mock('../src/services/mercadopago.service', () => ({
   ...jest.requireActual('../src/services/mercadopago.service'),
   searchSubscriptionsCached: jest.fn(async () => { if (subs instanceof Error) throw subs; return subs; }),
+  searchPausedSubscriptionsCached: jest.fn(async () => []),
   searchPlans: jest.fn(async () => planes),
   invalidatePlansCache: jest.fn(),
   invalidateSubsCache: jest.fn(),
@@ -28,6 +29,10 @@ jest.mock('../src/services/mercadopago.service', () => ({
   getSubscriptionStatus: jest.fn(async (id: string) => (Array.isArray(subs) ? subs.find((x) => x.id === id)?.status : undefined) || 'cancelled'),
   getPreapprovalDetail: jest.fn(async (id: string) => detalle[id] || null),
   setPreapprovalExternalReference: jest.fn(async (id: string, ref: string) => { llamadas.push(`rotulo:${id}:${ref}`); return true; }),
+}));
+jest.mock('../src/services/morosidad.service', () => ({
+  ...jest.requireActual('../src/services/morosidad.service'),
+  historialDeDebitos: jest.fn(async () => ({ porBaulera: new Map(), mesesConError: [] })),
 }));
 jest.mock('../src/services/planCatalog.service', () => ({
   ...jest.requireActual('../src/services/planCatalog.service'),

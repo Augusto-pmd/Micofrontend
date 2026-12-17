@@ -134,7 +134,11 @@ export interface Estudio {
     cuotasSinDebito: number; cuotasDebitoCortado: number; ocupadasSinDato: string[]; altasNoConcretadas: number; mesesConError: string[]; cuenta: MpCuenta;
   };
   diagnostico?: Diagnostico;
+  historialPorBaulera?: Record<string, CobroBaulera[]>;
 }
+// COBROS REALES de una baulera (del ocupante actual), un renglón por mes debitado. Lo usa la
+// «Deuda completa» de la ficha para leer lo mismo que este estudio. Misma forma que MpCharge.
+export interface CobroBaulera { period: string; date: string; amount: number; status: 'approved' | 'rejected' | 'pending' }
 // DIAGNOSTICO (?diag=1): como viene cada pago desde Mercado Pago. Sin nombres ni mails.
 export interface Diagnostico {
   formas: Array<{ forma: string; n: number }>;
@@ -241,7 +245,7 @@ export function armarCuotas(intentos: Intento[]): Cuota[] {
 }
 
 // PURO: arma el estudio completo.
-export function armarEstudio(e: EntradaEstudio, diag = false): Estudio {
+export function armarEstudio(e: EntradaEstudio, diag = false, conHistorial = false): Estudio {
   const mesHoy = e.hoy.slice(0, 7);
   const hoyIso = mediodia(e.hoy);
   const desde = e.meses[0], hasta = e.meses[e.meses.length - 1];
@@ -566,6 +570,9 @@ export function armarEstudio(e: EntradaEstudio, diag = false): Estudio {
       mesesConError: e.mesesConError, cuenta: e.cuenta,
     },
     ...(diagnostico ? { diagnostico } : {}),
+    // Solo los meses que Mercado Pago debitó (pagados por cualquier vía, o rechazados): los meses
+    // sin débito no van, esos los deduce quien lo usa.
+    ...(conHistorial ? { historialPorBaulera: Object.fromEntries([...propias.entries()].map(([code, l]) => [code, [...l].sort((a, b) => ms(a.vence) - ms(b.vence)).map((c): CobroBaulera => ({ period: c.mes, date: c.vence, amount: c.monto, status: c.pagada ? 'approved' : c.rechazos > 0 ? 'rejected' : 'pending' }))])) } : {}),
   };
 }
 
@@ -600,7 +607,7 @@ async function pagosDelMes(mes: string, mesHoy: string, forzar: boolean): Promis
 }
 
 export const MESES_MAX = 24;
-export async function leerEstudio(cantidadMeses: number, hoy: string, forzar = false, diag = false): Promise<Estudio & { at: string }> {
+async function cargarEntrada(cantidadMeses: number, hoy: string, forzar: boolean): Promise<EntradaEstudio> {
   const mesHoy = hoy.slice(0, 7);
   const n = Math.min(MESES_MAX, Math.max(1, Math.floor(cantidadMeses) || 12));
   const meses = Array.from({ length: n }, (_, k) => sigMes(mesHoy, k - (n - 1)));
@@ -627,6 +634,16 @@ export async function leerEstudio(cantidadMeses: number, hoy: string, forzar = f
   const transferencias: TransferEst[] = transfS.docs.map((d) => d.data()).filter((x) => x['status'] === 'approved').map((x) => ({ bauleraCodigo: String(x['bauleraCodigo'] || ''), periods: Array.isArray(x['periods']) ? x['periods'].map(String) : [String(x['period'] || '')], paidOn: String(x['paidOn'] || '') })).filter((t) => /^\d{4}-\d{2}-\d{2}$/.test(t.paidOn));
   const reservas: ReservaEst[] = resS.docs.map((d) => { const x = d.data(); return { id: d.id, status: String(x['status'] || ''), mpPreapprovalId: String(x['mpPreapprovalId'] || ''), bauleraCodigo: String(x['bauleraCodigo'] || ''), customerName: String(x['customerName'] || ''), customerEmail: String(x['customerEmail'] || ''), paymentMode: String(x['paymentMode'] || '') }; });
   const rooms: RoomEst[] = roomsS.docs.map((d) => { const x = d.data(); return { id: d.id, space: String(x['space'] || x['name'] || d.id), status: String(x['status'] || ''), price: x['price'] as number | string, priceOverride: (x['priceOverride'] ?? null) as number | string | null, tenantEmail: String(x['tenantEmail'] || ''), currentTenant: String(x['currentTenant'] || ''), reservationId: String(x['reservationId'] || ''), assignedAt: texto(x['assignedAt']), pagoPendiente: x['pagoPendiente'] === true, pagoPendienteDesde: texto(x['pagoPendienteDesde']) || null, areaM2: x['areaM2'] as number | string, lockPrice: x['lockPrice'] === true }; });
-  const estudio = armarEstudio({ hoy, meses, mesesConError: [...mesesConError].sort(), pagos, cuenta, deudas, transferencias, reservas, rooms, tablas }, diag);
+  return { hoy, meses, mesesConError: [...mesesConError].sort(), pagos, cuenta, deudas, transferencias, reservas, rooms, tablas };
+}
+export async function leerEstudio(cantidadMeses: number, hoy: string, forzar = false, diag = false): Promise<Estudio & { at: string }> {
+  const estudio = armarEstudio(await cargarEntrada(cantidadMeses, hoy, forzar), diag);
   return { ...estudio, at: new Date().toISOString() };
+}
+// Los cobros reales de cada baulera ocupada, por código canónico. `mesesConError` no vacío = la
+// lectura quedó incompleta: quien lo use no debe calcular deuda con eso.
+export async function historialDeDebitos(hoy: string): Promise<{ porBaulera: Map<string, CobroBaulera[]>; mesesConError: string[] }> {
+  const e = await cargarEntrada(MESES_LEIDOS_MIN, hoy, false);
+  const est = armarEstudio(e, false, true);
+  return { porBaulera: new Map(Object.entries(est.historialPorBaulera || {})), mesesConError: e.mesesConError };
 }

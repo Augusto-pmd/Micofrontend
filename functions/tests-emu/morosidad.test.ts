@@ -15,7 +15,7 @@ jest.mock('../src/services/mpPayments.service', () => ({
 
 import { db } from '../src/config/firebase';
 import { morosidadRouter } from '../src/routes/admin/morosidad';
-import { vaciarCacheMorosidad } from '../src/services/morosidad.service';
+import { vaciarCacheMorosidad, historialDeDebitos } from '../src/services/morosidad.service';
 import { hoyAR } from '../src/services/transfer.service';
 
 jest.setTimeout(30000);
@@ -94,6 +94,18 @@ describe('GET /admin/morosidad', () => {
     const r = await request(app).get('/m?meses=3');
     expect(r.status).toBe(502);
     expect(r.body.error).toMatch(/Mercado Pago no responde/);
+  });
+
+  it('da los cobros reales por baulera para la «Deuda completa» de la ficha, y avisa si la lectura quedó incompleta', async () => {
+    await room('r1', 'Z1-001');
+    porMes[mesN(-3)] = [debito(mesN(-3), '01', 'Z1-001', 's1')];
+    porMes[mesN(-2)] = [debito(mesN(-2), '01', 'Z1-001', 's1', 'rejected')];
+    const h = await historialDeDebitos(hoyAR());
+    expect(h.mesesConError).toEqual([]);
+    expect(h.porBaulera.get('Z11')!.map((c) => [c.period, c.status, c.amount])).toEqual([[mesN(-3), 'approved', 200000], [mesN(-2), 'rejected', 200000]]);
+    vaciarCacheMorosidad();
+    porMes[mesN(-1)] = new Error('Mercado Pago respondió 500');
+    expect((await historialDeDebitos(hoyAR())).mesesConError).toEqual([mesN(-1)]);
   });
 
   it('acota el período pedido', async () => {
