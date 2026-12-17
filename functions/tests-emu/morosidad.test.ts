@@ -48,6 +48,8 @@ describe('GET /admin/morosidad', () => {
       debito(mesN(-2), '01', 'Z1-003', 's3', 'rejected'),                                             // pagó por link
     ];
     porMes[mesN(-1)] = [debito(mesN(-1), '01', 'Z1-001', 's1'), debito(mesN(-1), '01', 'Z1-002', 's2', 'rejected'), debito(mesN(-1), '01', 'Z1-003', 's3', 'rejected')]; // Z1-002 por transferencia, Z1-003 impaga
+    // Este mes los tres tienen su débito: si faltara, el estudio lo contaría como mes sin débito.
+    porMes[mesHoy] = [debito(mesHoy, '01', 'Z1-001', 's1'), debito(mesHoy, '01', 'Z1-002', 's2'), debito(mesHoy, '01', 'Z1-003', 's3')];
     await db.collection('debts').doc('d1').set({ tipo: 'mes_adeudado', status: 'paid', bauleraCodigo: 'Z1-003', periodo: mesN(-2), paidAt: `${mesN(-2)}-15T15:00:00.000Z` });
     await db.collection('payments').doc('t1').set({ type: 'transfer', status: 'approved', bauleraCodigo: 'Z1-002', periods: [mesN(-1)], period: mesN(-1), paidOn: `${mesN(-1)}-10` });
     await db.collection('payments').doc('t2').set({ type: 'transfer', status: 'cancelled', bauleraCodigo: 'Z1-003', periods: [mesN(-1)], period: mesN(-1), paidOn: `${mesN(-1)}-10` });
@@ -61,7 +63,8 @@ describe('GET /admin/morosidad', () => {
     expect(r.body.totales).toMatchObject({ cuotas: 6, conAtraso: 3, porLink: 1, porTransferencia: 1, sinPagar: 1, montoSinPagar: 200000 });
     expect(r.body.abierta.casos).toMatchObject([{ baulera: 'Z1-003', mes: mesN(-1), monto: 200000, motivo: 'Fondos insuficientes' }]);
     expect(r.body.ocupacion).toMatchObject({ ocupadas: 3, habilitadas: 3, bloqueadas: 1, pct: 100 });
-    expect(r.body.calidad).toMatchObject({ debitos: 10, vinculo: { baulera: 10, suscripcion: 0, pagador: 0, ninguno: 0 }, cuenta: { nombre: 'CUENTA DE PRUEBA' } });
+    expect(r.body.calidad).toMatchObject({ debitos: 13, vinculo: { baulera: 13, suscripcion: 0, pagador: 0, ninguno: 0 }, cuenta: { nombre: 'CUENTA DE PRUEBA' }, ocupadasSinDato: [], cuotasDebitoCortado: 0 });
+    expect(r.body.abierta.debitoCortado).toEqual([]);
     expect(typeof r.body.at).toBe('string');
   });
 

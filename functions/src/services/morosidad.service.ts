@@ -1,6 +1,7 @@
 import { db } from '../config/firebase';
 import { canon, codeOf, codigoDeRef } from '../utils/bauleraCode';
 import { MpPay, MpCuenta, mesAR, buscarCreados, miCuenta } from './mpPayments.service';
+import { TablaTarifas, tarifaDelMes, loadTablas } from './deudaCompleta.service';
 
 // ESTUDIO DE MOROSIDAD (16/12/2026, pedido Augusto). SOLO LECTURA: no escribe nada.
 //
@@ -26,9 +27,16 @@ import { MpPay, MpCuenta, mesAR, buscarCreados, miCuenta } from './mpPayments.se
 //    sigue adentro) e incobrable ESTIMADO (el cliente ya se fue, o pasaron DIAS_INCOBRABLE días).
 //  - Una suscripción que nunca cobró nada y cuyo titular no ocupa hoy es una venta que no se
 //    concretó: no es mora y se informa aparte.
-//  - DÉBITO CORTADO: si la última cuota de una baulera ocupada quedó impaga y Mercado Pago dejó de
-//    intentar, los meses siguientes no existen como cuota. Se avisan aparte (no se suman solos):
-//    para que cuenten hay que marcar la baulera con pago pendiente.
+//  - MESES SIN DÉBITO (caso A1-007, 17/12/2026): mismo criterio que la «Deuda completa» de la
+//    ficha. Si la baulera sigue ocupada por quien venía pagando y Mercado Pago dejó de intentar
+//    (más de DIAS_DEBITO_CORTADO días sin intentos, haya quedado paga o no la última cuota), cada
+//    mes posterior es una cuota sin débito, a la tarifa de ESE mes (o al precio de la ficha si es
+//    especial). El mes en curso también cuenta: ya no hay débito vivo. Un link de deuda u otro
+//    pago la paga (con atraso); una transferencia cargada por ese mes la saca del estudio. No
+//    cuenta a quien pagó por adelantado. No se puede marcar «pago pendiente» a mano: esa marca
+//    es solo para bauleras que figuran libres o bloqueadas.
+//  - Lo que sigue sin ver: una baulera ocupada sin NINGÚN débito ni transferencia en lo leído
+//    (no hay de dónde saber desde cuándo debe). Se listan aparte.
 // Qué NO ve: pagos hechos por fuera de Mercado Pago (efectivo) o que no nombran la baulera.
 export const DIAS_MISMA_CUOTA = 20;
 export const DIAS_REINTENTO = 12;
@@ -64,16 +72,18 @@ export interface Cuota {
 
 export interface DeudaEst { id: string; tipo: string; status: string; bauleraCodigo: string; reservationId: string; email: string; periodo: string; periodos: string[]; paidAt: string | null; monto?: number }
 export interface TransferEst { bauleraCodigo: string; periods: string[]; paidOn: string }
-export interface ReservaEst { id: string; status: string; mpPreapprovalId: string; bauleraCodigo: string; customerName: string; customerEmail: string }
+export interface ReservaEst { id: string; status: string; mpPreapprovalId: string; bauleraCodigo: string; customerName: string; customerEmail: string; paymentMode?: string }
 export interface RoomEst {
   id: string; space: string; status: string; price: number | string; priceOverride?: number | string | null;
   tenantEmail: string; currentTenant: string; reservationId: string; assignedAt: string;
   pagoPendiente?: boolean; pagoPendienteDesde?: string | null;
+  areaM2?: number | string; lockPrice?: boolean;
 }
 export interface EntradaEstudio {
   hoy: string; meses: string[]; mesesConError: string[];
   pagos: MpPago[]; cuenta: MpCuenta;
   deudas: DeudaEst[]; transferencias: TransferEst[]; reservas: ReservaEst[]; rooms: RoomEst[];
+  tablas?: TablaTarifas[]; // historia de tarifas, para valuar los meses sin débito
 }
 
 export interface MesEstudio {
@@ -107,7 +117,7 @@ export interface Estudio {
   reincidencia: { clientes: number; conAtraso: number; reincidentes: number; pctDeLosAtrasos: number | null };
   calidad: {
     pagosLeidos: number; debitos: number; vinculo: Record<Vinculo, number>;
-    cuotasSinDebito: number; altasNoConcretadas: number; mesesConError: string[]; cuenta: MpCuenta;
+    cuotasSinDebito: number; cuotasDebitoCortado: number; ocupadasSinDato: string[]; altasNoConcretadas: number; mesesConError: string[]; cuenta: MpCuenta;
   };
   diagnostico?: Diagnostico;
 }
@@ -146,6 +156,7 @@ const MOTIVOS: Record<string, string> = {
   insufficient_amount: 'Fondos insuficientes',
   contracargo: 'Contracargo (el cliente desconoció el pago)',
   sin_debito: 'Sin débito: la suscripción ya no está activa',
+  debito_cortado: 'Sin débito: Mercado Pago no intentó el cobro',
 };
 const motivoLlano = (m: string): string => MOTIVOS[m] || (m ? m.replace(/^cc_rejected_/, '').replace(/_/g, ' ') : 'Sin detalle');
 
@@ -254,6 +265,13 @@ export function armarEstudio(e: EntradaEstudio, diag = false): Estudio {
     const code = codigoDe(c); const res = reservaDe(c);
     return (!!code && canon(x.bauleraCodigo) === code) || (!!res && !!x.reservationId && x.reservationId === res.id) || (!!c.email && minus(x.email) === c.email);
   };
+  const otrosPagos = [...new Map(e.pagos.map((p) => [String(p.id), p])).values()].filter((p) => {
+    const col = String(p.collector_id ?? p.collector?.id ?? '');
+    return (!col || col === e.cuenta.id) && p.status === 'approved' && p.operation_type === 'regular_payment'
+      && !/^(DEUDA|GAP)\b/i.test(String(p.external_reference || '').trim()) && !aIntento(p, e.cuenta.id);
+  }).map((p) => ({ id: String(p.id), fecha: String(p.date_approved || p.date_created || ''), monto: Number(p.transaction_amount) || 0, code: codigoDeRef(String(p.external_reference || '')) || codeOf(String(p.description || '')) }))
+    .filter((o) => !!o.code && Number.isFinite(ms(o.fecha))).sort((a, b) => ms(a.fecha) - ms(b.fecha));
+  const aplicarRecuperos = (): void => {
   for (const c of impagasPorFecha()) {
     const code = codigoDe(c);
     const d = e.deudas.find((x) => deudaDe(x, c) && periodosDe(x).includes(c.mes) && !usados.has(`d:${x.id}|${c.mes}`));
@@ -273,12 +291,6 @@ export function armarEstudio(e: EntradaEstudio, diag = false): Estudio {
   // Otro pago de Mercado Pago que nombra la baulera y es por el mismo importe (un link armado a
   // mano). No vale el pago de alta de un ocupante nuevo: si la baulera se reasignó después de la
   // cuota, solo cuenta lo pagado antes de esa reasignación.
-  const otrosPagos = [...new Map(e.pagos.map((p) => [String(p.id), p])).values()].filter((p) => {
-    const col = String(p.collector_id ?? p.collector?.id ?? '');
-    return (!col || col === e.cuenta.id) && p.status === 'approved' && p.operation_type === 'regular_payment'
-      && !/^(DEUDA|GAP)\b/i.test(String(p.external_reference || '').trim()) && !aIntento(p, e.cuenta.id);
-  }).map((p) => ({ id: String(p.id), fecha: String(p.date_approved || p.date_created || ''), monto: Number(p.transaction_amount) || 0, code: codigoDeRef(String(p.external_reference || '')) || codeOf(String(p.description || '')) }))
-    .filter((o) => !!o.code && Number.isFinite(ms(o.fecha))).sort((a, b) => ms(a.fecha) - ms(b.fecha));
   for (const c of impagasPorFecha()) {
     const code = codigoDe(c); if (!code || !(c.monto > 0)) continue;
     const asignada = ms(roomPorCodigo.get(code)?.assignedAt);
@@ -287,6 +299,8 @@ export function armarEstudio(e: EntradaEstudio, diag = false): Estudio {
       && Math.abs(x.monto - c.monto) <= c.monto * 0.01 && (!reasignada || ms(x.fecha) < asignada - 3 * DIA_MS));
     if (o) { usados.add(`o:${o.id}`); c.pagada = o.fecha; c.via = 'otro_pago'; }
   }
+  };
+  aplicarRecuperos();
 
   // ¿El que debe sigue ocupando la baulera? true / false / null (no se puede saber).
   const sigue = (c: Cuota): boolean | null => {
@@ -316,6 +330,53 @@ export function armarEstudio(e: EntradaEstudio, diag = false): Estudio {
     const adentro = sigue(c) === true;
     return !adentro;
   };
+  // MESES SIN DÉBITO (mismo criterio que la «Deuda completa» de la ficha): la baulera sigue ocupada
+  // por quien venía pagando y Mercado Pago dejó de intentar el cobro. Cada mes posterior al último
+  // débito es una cuota sin débito, al precio de ese mes.
+  const propias = new Map<string, Cuota[]>();
+  for (const c of cuotas) {
+    if (c.sinDebito || noConcretada(c)) continue;
+    const code = codigoDe(c); if (!code || sigue(c) !== true) continue;
+    propias.set(code, [...(propias.get(code) || []), c]);
+  }
+  const tablas = e.tablas || [];
+  const cortadas: Array<{ baulera: string; desde: string; cuotas: Cuota[] }> = [];
+  for (const [code, lista] of propias) {
+    const r = roomPorCodigo.get(code);
+    if (!r || r.status !== 'occupied' || r.pagoPendiente) continue;
+    if (e.reservas.some((x) => x.id === r.reservationId && x.paymentMode === 'onetime')) continue; // pagó por adelantado
+    const c = lista.reduce((a, b) => (ms(b.vence) > ms(a.vence) ? b : a));
+    if (diasEntre(c.vence, hoyIso) <= DIAS_DEBITO_CORTADO) continue;
+    // Si algún mes posterior no se pudo leer de Mercado Pago, no se sabe si hubo débito: no se inventa.
+    let sinLeer = false;
+    for (let m = sigMes(c.mes); m <= mesHoy; m = sigMes(m)) if (e.mesesConError.includes(m)) sinLeer = true;
+    if (sinLeer) continue;
+    const diaDebito = Number(diaAR(c.vence).slice(8, 10));
+    const especial = (r.priceOverride !== undefined && r.priceOverride !== null) || r.lockPrice === true;
+    const nuevas: Cuota[] = [];
+    for (let m = sigMes(c.mes); m <= mesHoy; m = sigMes(m)) {
+      if (cuotas.some((x) => x.mes === m && codigoDe(x) === code)) continue;
+      const [y, mm] = m.split('-').map(Number);
+      const dia = Math.min(diaDebito, new Date(Date.UTC(y, mm, 0)).getUTCDate());
+      const vence = mediodia(`${m}-${String(dia).padStart(2, '0')}`);
+      if (vence > hoyIso && m !== mesHoy) continue;
+      const monto = (especial ? Number(r.priceOverride ?? r.price) : tarifaDelMes(tablas, Number(r.areaM2) || 0, m)) || Number(r.price) || c.monto;
+      nuevas.push({ clave: c.clave, vinculo: c.vinculo, mes: m, vence: vence > hoyIso ? mediodia(`${m}-01`) : vence, monto, intentos: 0, rechazos: 0, pagada: null, via: null, motivo: 'debito_cortado', email: c.email, baulera: c.baulera, subIds: [...c.subIds], sinDebito: true });
+    }
+    if (nuevas.length) { cuotas.push(...nuevas); cortadas.push({ baulera: r.space || code, desde: c.mes, cuotas: nuevas }); }
+  }
+  if (cortadas.length) {
+    aplicarRecuperos(); // un link de deuda, una transferencia u otro pago por esos meses los paga
+    // El mes que se pagó por transferencia no fue un débito fallido: sale del estudio.
+    const fuera = new Set(cortadas.flatMap((x) => x.cuotas).filter((c) => c.via === 'transferencia'));
+    if (fuera.size) cuotas.splice(0, cuotas.length, ...cuotas.filter((c) => !fuera.has(c)));
+  }
+  const debitoCortado = cortadas.map((x) => { const imp = x.cuotas.filter((c) => !c.pagada && c.mes >= desde && c.mes <= hasta); return { baulera: x.baulera, desde: x.desde, mesesSinDebito: imp.length, estimado: r2(imp.reduce((s, c) => s + c.monto, 0)) }; })
+    .filter((x) => x.mesesSinDebito > 0).sort((a, b) => b.estimado - a.estimado || a.baulera.localeCompare(b.baulera));
+  // Ocupadas que el estudio no ve: sin ningún débito propio ni transferencia en lo leído.
+  const conTransferencia = new Set(e.transferencias.map((x) => canon(x.bauleraCodigo)));
+  const ocupadasSinDato = e.rooms.filter((r) => r.status === 'occupied' && !r.pagoPendiente && !propias.has(canon(r.space)) && !conTransferencia.has(canon(r.space))).map((r) => r.space).sort();
+
   const altasNoConcretadas = cuotas.filter(noConcretada);
   const validas = cuotas.filter((c) => !altasNoConcretadas.includes(c));
 
@@ -373,20 +434,6 @@ export function armarEstudio(e: EntradaEstudio, diag = false): Estudio {
     const cliente = (v.sigueAdentro !== false && room?.currentTenant) || res?.customerName || v.c.email || '';
     return { baulera: room?.space || code || '—', cliente, mes: v.c.mes, monto: v.c.monto, dias: v.dias, estado: v.estado as CasoAbierto['estado'], motivo: motivoLlano(v.c.motivo), intentos: v.c.intentos, sinDebito: v.c.sinDebito, sigueAdentro: v.sigueAdentro };
   });
-
-  // Débito cortado: la última cuota de la baulera quedó impaga, Mercado Pago no volvió a intentar
-  // y el cliente sigue adentro sin estar marcado con pago pendiente.
-  const ultimaPorCodigo = new Map<string, Cuota>();
-  for (const c of validas) { const code = codigoDe(c); if (!code) continue; const u = ultimaPorCodigo.get(code); if (!u || ms(c.vence) > ms(u.vence)) ultimaPorCodigo.set(code, c); }
-  const diaHoy = Number(e.hoy.slice(8, 10));
-  const debitoCortado = [...ultimaPorCodigo.entries()].map(([code, c]) => {
-    const r = roomPorCodigo.get(code);
-    if (!r || c.pagada || c.sinDebito || r.status !== 'occupied' || r.pagoPendiente || sigue(c) !== true || diasEntre(c.vence, hoyIso) <= DIAS_DEBITO_CORTADO) return null;
-    const diaDebito = Number(diaAR(c.vence).slice(8, 10));
-    let n = 0;
-    for (let m = sigMes(c.mes); m <= mesHoy; m = sigMes(m)) if (m < mesHoy || diaHoy >= diaDebito) n++;
-    return n > 0 ? { baulera: r.space || code, desde: c.mes, mesesSinDebito: n, estimado: r2(n * (Number(r.priceOverride ?? r.price) || c.monto)) } : null;
-  }).filter((x): x is { baulera: string; desde: string; mesesSinDebito: number; estimado: number } => !!x).sort((a, b) => b.estimado - a.estimado || a.baulera.localeCompare(b.baulera));
 
   // Diagnostico: forma de cada pago leido y, por cada cuota abierta, los pagos relacionados.
   let diagnostico: Diagnostico | undefined;
@@ -470,7 +517,7 @@ export function armarEstudio(e: EntradaEstudio, diag = false): Estudio {
     reincidencia: { clientes: clientes.size, conAtraso: porCliente.size, reincidentes: reinc.length, pctDeLosAtrasos: pct(reinc.reduce((s, n) => s + n, 0), totalAtrasos) },
     calidad: {
       pagosLeidos: new Set(e.pagos.map((p) => String(p.id))).size, debitos: unicos.length, vinculo,
-      cuotasSinDebito: enVentana.filter((v) => v.c.sinDebito).length, altasNoConcretadas: altasNoConcretadas.filter((c) => c.mes >= desde && c.mes <= hasta).length,
+      cuotasSinDebito: enVentana.filter((v) => v.c.sinDebito && v.c.motivo !== 'debito_cortado').length, cuotasDebitoCortado: enVentana.filter((v) => v.c.motivo === 'debito_cortado').length, ocupadasSinDato, altasNoConcretadas: altasNoConcretadas.filter((c) => c.mes >= desde && c.mes <= hasta).length,
       mesesConError: e.mesesConError, cuenta: e.cuenta,
     },
     ...(diagnostico ? { diagnostico } : {}),
@@ -525,14 +572,14 @@ export async function leerEstudio(cantidadMeses: number, hoy: string, forzar = f
   }
   // Sin ningún mes leído no hay estudio: se avisa, nunca se muestra un cero.
   if (mesesConError.length === aLeer.length) throw new Error('Mercado Pago no responde');
-  const [debtsS, transfS, resS, roomsS] = await Promise.all([
+  const [debtsS, transfS, resS, roomsS, tablas] = await Promise.all([
     db.collection('debts').get(), db.collection('payments').where('type', '==', 'transfer').get(),
-    db.collection('reservations').get(), db.collection('storageRooms').get(),
+    db.collection('reservations').get(), db.collection('storageRooms').get(), loadTablas(),
   ]);
   const deudas: DeudaEst[] = debtsS.docs.map((d) => { const x = d.data(); return { id: d.id, tipo: String(x['tipo'] || ''), status: String(x['status'] || ''), bauleraCodigo: String(x['bauleraCodigo'] || ''), reservationId: String(x['reservationId'] || ''), email: String(x['email'] || ''), periodo: String(x['periodo'] || ''), periodos: Array.isArray(x['periodos']) ? x['periodos'].map(String) : [], paidAt: texto(x['paidAt']) || null, monto: Number(x['monto']) || 0 }; });
   const transferencias: TransferEst[] = transfS.docs.map((d) => d.data()).filter((x) => x['status'] === 'approved').map((x) => ({ bauleraCodigo: String(x['bauleraCodigo'] || ''), periods: Array.isArray(x['periods']) ? x['periods'].map(String) : [String(x['period'] || '')], paidOn: String(x['paidOn'] || '') })).filter((t) => /^\d{4}-\d{2}-\d{2}$/.test(t.paidOn));
-  const reservas: ReservaEst[] = resS.docs.map((d) => { const x = d.data(); return { id: d.id, status: String(x['status'] || ''), mpPreapprovalId: String(x['mpPreapprovalId'] || ''), bauleraCodigo: String(x['bauleraCodigo'] || ''), customerName: String(x['customerName'] || ''), customerEmail: String(x['customerEmail'] || '') }; });
-  const rooms: RoomEst[] = roomsS.docs.map((d) => { const x = d.data(); return { id: d.id, space: String(x['space'] || x['name'] || d.id), status: String(x['status'] || ''), price: x['price'] as number | string, priceOverride: (x['priceOverride'] ?? null) as number | string | null, tenantEmail: String(x['tenantEmail'] || ''), currentTenant: String(x['currentTenant'] || ''), reservationId: String(x['reservationId'] || ''), assignedAt: texto(x['assignedAt']), pagoPendiente: x['pagoPendiente'] === true, pagoPendienteDesde: texto(x['pagoPendienteDesde']) || null }; });
-  const estudio = armarEstudio({ hoy, meses, mesesConError: mesesConError.filter((m) => meses.includes(m)).sort(), pagos, cuenta, deudas, transferencias, reservas, rooms }, diag);
+  const reservas: ReservaEst[] = resS.docs.map((d) => { const x = d.data(); return { id: d.id, status: String(x['status'] || ''), mpPreapprovalId: String(x['mpPreapprovalId'] || ''), bauleraCodigo: String(x['bauleraCodigo'] || ''), customerName: String(x['customerName'] || ''), customerEmail: String(x['customerEmail'] || ''), paymentMode: String(x['paymentMode'] || '') }; });
+  const rooms: RoomEst[] = roomsS.docs.map((d) => { const x = d.data(); return { id: d.id, space: String(x['space'] || x['name'] || d.id), status: String(x['status'] || ''), price: x['price'] as number | string, priceOverride: (x['priceOverride'] ?? null) as number | string | null, tenantEmail: String(x['tenantEmail'] || ''), currentTenant: String(x['currentTenant'] || ''), reservationId: String(x['reservationId'] || ''), assignedAt: texto(x['assignedAt']), pagoPendiente: x['pagoPendiente'] === true, pagoPendienteDesde: texto(x['pagoPendienteDesde']) || null, areaM2: x['areaM2'] as number | string, lockPrice: x['lockPrice'] === true }; });
+  const estudio = armarEstudio({ hoy, meses, mesesConError: mesesConError.filter((m) => meses.includes(m)).sort(), pagos, cuenta, deudas, transferencias, reservas, rooms, tablas }, diag);
   return { ...estudio, at: new Date().toISOString() };
 }
