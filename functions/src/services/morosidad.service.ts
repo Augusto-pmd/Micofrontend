@@ -13,17 +13,27 @@ import { MpPay, MpCuenta, mesAR, buscarCreados, miCuenta } from './mpPayments.se
 //    son la misma cuota; una cuota nueva empieza cuando la anterior ya se pagó o pasaron más de
 //    DIAS_MISMA_CUOTA días desde el primer intento.
 //  - Pagó al primer intento / pagó con atraso (días entre el primer intento y el pago) / sin pagar.
-//  - También pagan una cuota: un link de deuda pagado (tipo mes_adeudado) y una transferencia cargada.
+//  - También pagan una cuota: un link de deuda pagado (tipo mes_adeudado), una transferencia cargada
+//    y otro pago de Mercado Pago que nombra la baulera y es por el mismo importe (un link armado a
+//    mano). El pago manual de la suscripción trae otro tipo de operación pero la misma suscripción:
+//    se toma como un intento más de la cuota.
+//  - Un débito de fin de mes cobra el mes que empieza: el link de deuda puede estar cargado con el
+//    mes de al lado. Se acepta solo si la cuota venció del 25 en adelante o hasta el 5.
 //  - Las bauleras «ocupada · pago pendiente» suman los meses que deben aunque Mercado Pago ya no
 //    intente cobrarlos (si no, los peores casos no se verían).
 //  - Lo impago se separa en: en reintento (Mercado Pago todavía reintenta), en mora (el cliente
 //    sigue adentro) e incobrable ESTIMADO (el cliente ya se fue, o pasaron DIAS_INCOBRABLE días).
 //  - Una suscripción que nunca cobró nada y cuyo titular no ocupa hoy es una venta que no se
 //    concretó: no es mora y se informa aparte.
-// Qué NO ve: pagos de deuda hechos por fuera del sistema (efectivo, un link armado a mano).
+//  - DÉBITO CORTADO: si la última cuota de una baulera ocupada quedó impaga y Mercado Pago dejó de
+//    intentar, los meses siguientes no existen como cuota. Se avisan aparte (no se suman solos):
+//    para que cuenten hay que marcar la baulera con pago pendiente.
+// Qué NO ve: pagos hechos por fuera de Mercado Pago (efectivo) o que no nombran la baulera.
 export const DIAS_MISMA_CUOTA = 20;
 export const DIAS_REINTENTO = 12;
 export const DIAS_INCOBRABLE = 90;
+export const DIAS_OTRO_PAGO = 120;   // hasta cuándo un pago a mano puede ser de una cuota vieja
+export const DIAS_DEBITO_CORTADO = 35; // sin intentos nuevos después de este plazo, el débito se cortó
 
 export interface MpPago extends MpPay {
   date_created?: string | null;
@@ -46,7 +56,7 @@ export interface Cuota {
   clave: string; vinculo: Vinculo;
   mes: string; vence: string; monto: number;
   intentos: number; rechazos: number;
-  pagada: string | null; via: 'debito' | 'link' | 'transferencia' | null;
+  pagada: string | null; via: 'debito' | 'link' | 'transferencia' | 'otro_pago' | null;
   motivo: string; email: string; baulera: string; subIds: string[];
   sinDebito: boolean;
 }
@@ -82,14 +92,17 @@ export interface Estudio {
   criterio: { diasReintento: number; diasIncobrable: number; diasMismaCuota: number };
   ocupacion: { ocupadas: number; habilitadas: number; bloqueadas: number; total: number; pct: number | null; pctSobreTotal: number | null; pagoPendiente: number };
   totales: {
-    meses: number; cuotas: number; monto: number; primerIntento: number; conAtraso: number; porLink: number; porTransferencia: number;
+    meses: number; cuotas: number; monto: number; primerIntento: number; conAtraso: number; porLink: number; porTransferencia: number; porOtroPago: number;
     sinPagar: number; montoSinPagar: number; incobrable: number; montoIncobrable: number;
     pctNoATermino: number | null; pctRecuperado: number | null; pctSinCobrar: number | null; pctMontoSinCobrar: number | null; pctMontoIncobrable: number | null;
   };
   meses: MesEstudio[];
   demoras: { casos: number; mediana: number | null; promedio: number | null; tramos: Array<{ tramo: string; n: number }> };
   motivos: Array<{ motivo: string; n: number }>;
-  abierta: { cantidad: number; total: number; enReintento: number; enMora: number; incobrable: number; tramos: Array<{ tramo: string; n: number; monto: number }>; casos: CasoAbierto[] };
+  abierta: {
+    cantidad: number; total: number; enReintento: number; enMora: number; incobrable: number; tramos: Array<{ tramo: string; n: number; monto: number }>; casos: CasoAbierto[];
+    debitoCortado: Array<{ baulera: string; desde: string; mesesSinDebito: number; estimado: number }>;
+  };
   reincidencia: { clientes: number; conAtraso: number; reincidentes: number; pctDeLosAtrasos: number | null };
   calidad: {
     pagosLeidos: number; debitos: number; vinculo: Record<Vinculo, number>;
@@ -151,7 +164,9 @@ export function aIntento(p: MpPago, cuentaId: string): Intento | null {
   if (collector && collector !== cuentaId) return null;
   const poi = p.point_of_interaction || {};
   const subId = String(poi.transaction_data?.subscription_id || (p.metadata || {})['preapproval_id'] || '');
-  const esDebito = DEBITO_TYPES.has(String(p.operation_type)) || String(poi.type || '').toUpperCase() === 'SUBSCRIPTIONS';
+  // El pago manual de una suscripción llega como 'regular_payment' sin tipo de interacción, pero
+  // con la suscripción: también es un cobro de esa cuota.
+  const esDebito = DEBITO_TYPES.has(String(p.operation_type)) || String(poi.type || '').toUpperCase() === 'SUBSCRIPTIONS' || !!subId;
   if (!esDebito) return null;
   const fecha = String(p.date_created || p.date_approved || '');
   if (!diaAR(fecha)) return null;
@@ -228,14 +243,46 @@ export function armarEstudio(e: EntradaEstudio, diag = false): Estudio {
 
   // Pagos por fuera del débito: links de deuda y transferencias. Cada uno apaga una sola cuota.
   const usados = new Set<string>();
-  for (const c of cuotas.filter((x) => !x.pagada).sort((a, b) => a.vence.localeCompare(b.vence))) {
+  const DIA_MS = 86400_000;
+  const ms = (iso: string | null | undefined): number => Date.parse(String(iso || ''));
+  const impagasPorFecha = (): Cuota[] => cuotas.filter((x) => !x.pagada).sort((a, b) => ms(a.vence) - ms(b.vence));
+  const periodosDe = (x: DeudaEst): string[] => (x.periodos && x.periodos.length ? x.periodos : [x.periodo]);
+  const deudaDe = (x: DeudaEst, c: Cuota): boolean => {
+    if (!(x.tipo === 'mes_adeudado' && x.status === 'paid' && !!x.paidAt) || ms(x.paidAt) < ms(c.vence) - DIA_MS) return false;
     const code = codigoDe(c); const res = reservaDe(c);
-    const d = e.deudas.find((x) => x.tipo === 'mes_adeudado' && x.status === 'paid' && !!x.paidAt
-      && (x.periodos && x.periodos.length ? x.periodos : [x.periodo]).includes(c.mes) && !usados.has(`d:${x.id}|${c.mes}`)
-      && ((!!code && canon(x.bauleraCodigo) === code) || (!!res && !!x.reservationId && x.reservationId === res.id) || (!!c.email && minus(x.email) === c.email)));
+    return (!!code && canon(x.bauleraCodigo) === code) || (!!res && !!x.reservationId && x.reservationId === res.id) || (!!c.email && minus(x.email) === c.email);
+  };
+  for (const c of impagasPorFecha()) {
+    const code = codigoDe(c);
+    const d = e.deudas.find((x) => deudaDe(x, c) && periodosDe(x).includes(c.mes) && !usados.has(`d:${x.id}|${c.mes}`));
     if (d) { usados.add(`d:${d.id}|${c.mes}`); c.pagada = String(d.paidAt); c.via = 'link'; continue; }
     const ti = e.transferencias.findIndex((x, k) => !!code && canon(x.bauleraCodigo) === code && x.periods.includes(c.mes) && !usados.has(`t:${k}|${c.mes}`));
     if (ti >= 0) { usados.add(`t:${ti}|${c.mes}`); c.pagada = mediodia(e.transferencias[ti].paidOn); c.via = 'transferencia'; }
+  }
+  // El link quedó cargado con el mes de al lado (el débito del 31 cobra el mes que empieza).
+  for (const c of impagasPorFecha()) {
+    const dia = Number(diaAR(c.vence).slice(8, 10));
+    const lado = dia >= 25 ? sigMes(c.mes) : dia <= 5 ? sigMes(c.mes, -1) : '';
+    if (!lado) continue;
+    const d = e.deudas.find((x) => deudaDe(x, c) && periodosDe(x).includes(lado) && !usados.has(`d:${x.id}|${lado}`));
+    if (d) { usados.add(`d:${d.id}|${lado}`); c.pagada = String(d.paidAt); c.via = 'link'; }
+  }
+  // Otro pago de Mercado Pago que nombra la baulera y es por el mismo importe (un link armado a
+  // mano). No vale el pago de alta de un ocupante nuevo: si la baulera se reasignó después de la
+  // cuota, solo cuenta lo pagado antes de esa reasignación.
+  const otrosPagos = [...new Map(e.pagos.map((p) => [String(p.id), p])).values()].filter((p) => {
+    const col = String(p.collector_id ?? p.collector?.id ?? '');
+    return (!col || col === e.cuenta.id) && p.status === 'approved' && p.operation_type === 'regular_payment'
+      && !/^(DEUDA|GAP)\b/i.test(String(p.external_reference || '').trim()) && !aIntento(p, e.cuenta.id);
+  }).map((p) => ({ id: String(p.id), fecha: String(p.date_approved || p.date_created || ''), monto: Number(p.transaction_amount) || 0, code: codigoDeRef(String(p.external_reference || '')) || codeOf(String(p.description || '')) }))
+    .filter((o) => !!o.code && Number.isFinite(ms(o.fecha))).sort((a, b) => ms(a.fecha) - ms(b.fecha));
+  for (const c of impagasPorFecha()) {
+    const code = codigoDe(c); if (!code || !(c.monto > 0)) continue;
+    const asignada = ms(roomPorCodigo.get(code)?.assignedAt);
+    const reasignada = Number.isFinite(asignada) && asignada > ms(c.vence);
+    const o = otrosPagos.find((x) => x.code === code && !usados.has(`o:${x.id}`) && ms(x.fecha) >= ms(c.vence) && ms(x.fecha) <= ms(c.vence) + DIAS_OTRO_PAGO * DIA_MS
+      && Math.abs(x.monto - c.monto) <= c.monto * 0.01 && (!reasignada || ms(x.fecha) < asignada - 3 * DIA_MS));
+    if (o) { usados.add(`o:${o.id}`); c.pagada = o.fecha; c.via = 'otro_pago'; }
   }
 
   // ¿El que debe sigue ocupando la baulera? true / false / null (no se puede saber).
@@ -324,6 +371,20 @@ export function armarEstudio(e: EntradaEstudio, diag = false): Estudio {
     return { baulera: room?.space || code || '—', cliente, mes: v.c.mes, monto: v.c.monto, dias: v.dias, estado: v.estado as CasoAbierto['estado'], motivo: motivoLlano(v.c.motivo), intentos: v.c.intentos, sinDebito: v.c.sinDebito, sigueAdentro: v.sigueAdentro };
   });
 
+  // Débito cortado: la última cuota de la baulera quedó impaga, Mercado Pago no volvió a intentar
+  // y el cliente sigue adentro sin estar marcado con pago pendiente.
+  const ultimaPorCodigo = new Map<string, Cuota>();
+  for (const c of validas) { const code = codigoDe(c); if (!code) continue; const u = ultimaPorCodigo.get(code); if (!u || ms(c.vence) > ms(u.vence)) ultimaPorCodigo.set(code, c); }
+  const diaHoy = Number(e.hoy.slice(8, 10));
+  const debitoCortado = [...ultimaPorCodigo.entries()].map(([code, c]) => {
+    const r = roomPorCodigo.get(code);
+    if (!r || c.pagada || c.sinDebito || r.status !== 'occupied' || r.pagoPendiente || sigue(c) !== true || diasEntre(c.vence, hoyIso) <= DIAS_DEBITO_CORTADO) return null;
+    const diaDebito = Number(diaAR(c.vence).slice(8, 10));
+    let n = 0;
+    for (let m = sigMes(c.mes); m <= mesHoy; m = sigMes(m)) if (m < mesHoy || diaHoy >= diaDebito) n++;
+    return n > 0 ? { baulera: r.space || code, desde: c.mes, mesesSinDebito: n, estimado: r2(n * (Number(r.priceOverride ?? r.price) || c.monto)) } : null;
+  }).filter((x): x is { baulera: string; desde: string; mesesSinDebito: number; estimado: number } => !!x).sort((a, b) => b.estimado - a.estimado || a.baulera.localeCompare(b.baulera));
+
   // Diagnostico: forma de cada pago leido y, por cada cuota abierta, los pagos relacionados.
   let diagnostico: Diagnostico | undefined;
   if (diag) {
@@ -385,7 +446,7 @@ export function armarEstudio(e: EntradaEstudio, diag = false): Estudio {
     },
     totales: {
       meses: cerrados.length, cuotas: tCuotas, monto: tMonto, primerIntento: tPrimer, conAtraso: tAtraso,
-      porLink: enCerrados.filter((v) => v.c.via === 'link').length, porTransferencia: enCerrados.filter((v) => v.c.via === 'transferencia').length,
+      porLink: enCerrados.filter((v) => v.c.via === 'link').length, porTransferencia: enCerrados.filter((v) => v.c.via === 'transferencia').length, porOtroPago: enCerrados.filter((v) => v.c.via === 'otro_pago').length,
       sinPagar: tSin, montoSinPagar: tMontoSin, incobrable: sum((m) => m.incobrable), montoIncobrable: tMontoInc,
       pctNoATermino: pct(tCuotas - tPrimer, tCuotas), pctRecuperado: pct(tAtraso, tCuotas - tPrimer), pctSinCobrar: pct(tSin, tCuotas),
       pctMontoSinCobrar: pct(tMontoSin, tMonto), pctMontoIncobrable: pct(tMontoInc, tMonto),
@@ -400,7 +461,7 @@ export function armarEstudio(e: EntradaEstudio, diag = false): Estudio {
       cantidad: abiertas.length, total: montoDe(abiertas),
       enReintento: montoDe(abiertas.filter((v) => v.estado === 'en_reintento')), enMora: montoDe(abiertas.filter((v) => v.estado === 'en_mora')), incobrable: montoDe(abiertas.filter((v) => v.estado === 'incobrable')),
       tramos: TA.map(([tramo, a, b]) => { const x = abiertas.filter((v) => v.dias >= a && v.dias <= b); return { tramo, n: x.length, monto: montoDe(x) }; }),
-      casos,
+      casos, debitoCortado,
     },
     reincidencia: { clientes: clientes.size, conAtraso: porCliente.size, reincidentes: reinc.length, pctDeLosAtrasos: pct(reinc.reduce((s, n) => s + n, 0), totalAtrasos) },
     calidad: {

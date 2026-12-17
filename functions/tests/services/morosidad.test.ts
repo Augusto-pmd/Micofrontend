@@ -189,3 +189,83 @@ describe('el estudio', () => {
     expect(e.totales.cuotas).toBe(2);
   });
 });
+
+// Casos hallados al leer Mercado Pago real (17/12/2026): tres formas de pagar que no son el débito
+// automático y que el estudio daba por impagas.
+describe('pagos que no son el débito automático', () => {
+  const manual = (dia: string, x: Partial<MpPago> = {}) => ok(dia, { operation_type: 'regular_payment', point_of_interaction: undefined, metadata: { preapproval_id: 'sub-1' }, ...x });
+  const aMano = (dia: string, x: Partial<MpPago> = {}) => ok(dia, { operation_type: 'regular_payment', point_of_interaction: { type: 'CHECKOUT' }, external_reference: null, description: 'Mes baulera Z1-001', payer: { id: 900 }, ...x });
+  const deuda = (x: Record<string, unknown> = {}) => ({ id: 'd1', tipo: 'mes_adeudado', status: 'paid', bauleraCodigo: 'Z1-001', reservationId: '', email: '', periodo: '2026-11', periodos: [] as string[], paidAt: '2026-11-18T15:00:00.000Z', ...x });
+
+  it('el pago manual de la suscripción (otro tipo de operación, misma suscripción) paga la cuota', () => {
+    expect(aIntento(manual('2026-10-08'), '99')).toMatchObject({ estado: 'aprobado', subId: 'sub-1', baulera: 'Z11' });
+    const e = armarEstudio(entrada({ pagos: [rech('2026-10-03'), rech('2026-10-06'), manual('2026-10-08')] }));
+    expect(mesDe(e, '2026-10')).toMatchObject({ cuotas: 1, sinPagar: 0, atrasoMismoMes: 1 });
+    expect(e.abierta.cantidad).toBe(0);
+  });
+  it('un pago común sin suscripción sigue sin ser un débito', () => {
+    expect(aIntento(aMano('2026-10-08'), '99')).toBeNull();
+  });
+
+  it('un link de deuda cargado en el mes siguiente paga la cuota debitada a fin de mes', () => {
+    const e = armarEstudio(entrada({ pagos: [rech('2026-10-31'), rech('2026-11-01'), rech('2026-11-03')], deudas: [deuda()] }));
+    expect(mesDe(e, '2026-10')).toMatchObject({ cuotas: 1, sinPagar: 0 });
+    expect(e.totales.porLink).toBe(1);
+  });
+  it('ese link no paga dos cuotas, ni una que no sea de fin o principio de mes', () => {
+    const dos = armarEstudio(entrada({ pagos: [rech('2026-10-31'), rech('2026-11-30')], deudas: [deuda()] }));
+    expect(dos.abierta.cantidad).toBe(1);
+    const medio = armarEstudio(entrada({ pagos: [rech('2026-10-15')], deudas: [deuda()] }));
+    expect(mesDe(medio, '2026-10').sinPagar).toBe(1);
+  });
+  it('el link del mismo mes se usa antes que el del mes de al lado', () => {
+    const e = armarEstudio(entrada({ pagos: [rech('2026-10-31'), rech('2026-11-28')], deudas: [deuda({ id: 'a', periodo: '2026-11', paidAt: '2026-12-02T15:00:00.000Z' })] }));
+    expect(mesDe(e, '2026-11').sinPagar).toBe(0);
+    expect(mesDe(e, '2026-10').sinPagar).toBe(1);
+  });
+
+  it('un link armado a mano por el mismo importe y con la baulera en la descripción paga la cuota', () => {
+    const e = armarEstudio(entrada({ pagos: [rech('2026-09-18'), rech('2026-09-22'), aMano('2026-10-25')] }));
+    expect(mesDe(e, '2026-09')).toMatchObject({ cuotas: 1, sinPagar: 0, atrasoMesSiguiente: 1 });
+    expect(e.totales.porOtroPago).toBe(1);
+    expect(e.demoras.mediana).toBe(37);
+  });
+  it('no lo toma si el importe es otro, si es de otra baulera, si es anterior o si fue devuelto', () => {
+    const sin = (p: MpPago) => mesDe(armarEstudio(entrada({ pagos: [rech('2026-10-01'), p] })), '2026-10').sinPagar;
+    expect(sin(aMano('2026-10-20', { transaction_amount: 60000 }))).toBe(1);
+    expect(sin(aMano('2026-10-20', { description: 'Mes baulera Z1-009' }))).toBe(1);
+    expect(sin(aMano('2026-09-20'))).toBe(1);
+    expect(sin(aMano('2026-10-20', { status: 'refunded' }))).toBe(1);
+    expect(sin(aMano('2026-10-20'))).toBe(0);
+  });
+  it('un mismo pago a mano no paga dos cuotas', () => {
+    const e = armarEstudio(entrada({ pagos: [rech('2026-09-01'), rech('2026-10-01'), aMano('2026-10-20')] }));
+    expect(e.abierta.cantidad).toBe(1);
+    expect(mesDe(e, '2026-09').sinPagar).toBe(0);
+  });
+  it('el pago de alta de un ocupante nuevo no paga la deuda del anterior', () => {
+    const e = armarEstudio(entrada({
+      rooms: [room('Z1-001', { assignedAt: '2026-11-20T12:00:00.000Z', tenantEmail: 'nuevo@prueba.test' })],
+      pagos: [ok('2026-09-01'), rech('2026-10-01'), aMano('2026-11-19')],
+    }));
+    expect(mesDe(e, '2026-10')).toMatchObject({ sinPagar: 1, incobrable: 1 });
+  });
+});
+
+describe('débito cortado: Mercado Pago dejó de intentar y la baulera sigue ocupada', () => {
+  it('avisa la baulera, desde cuándo y cuántos meses quedaron sin débito', () => {
+    const e = armarEstudio(entrada({ rooms: [room('Z1-001', { price: 120000 })], pagos: [ok('2026-08-01'), rech('2026-09-01'), rech('2026-09-04'), rech('2026-10-01'), rech('2026-10-04')] }));
+    expect(e.abierta.debitoCortado).toEqual([{ baulera: 'Z1-001', desde: '2026-10', mesesSinDebito: 2, estimado: 240000 }]);
+  });
+  it('no avisa si la última cuota se pagó, si es reciente, si ya tiene pago pendiente o si el cliente se fue', () => {
+    const cortado = (x: Partial<EntradaEstudio>) => armarEstudio(entrada(x)).abierta.debitoCortado;
+    expect(cortado({ pagos: [rech('2026-10-01'), ok('2026-10-05')] })).toEqual([]);
+    expect(cortado({ pagos: [ok('2026-11-01'), rech('2026-12-01')] })).toEqual([]);
+    expect(cortado({ rooms: [room('Z1-001', { pagoPendiente: true, pagoPendienteDesde: '2026-10-01' })], pagos: [ok('2026-09-01'), rech('2026-10-01')] })).toEqual([]);
+    expect(cortado({ rooms: [room('Z1-001', { status: 'available' })], pagos: [ok('2026-09-01'), rech('2026-10-01')] })).toEqual([]);
+  });
+  it('el mes en curso cuenta recién cuando pasó el día del débito', () => {
+    const e = armarEstudio(entrada({ hoy: '2026-12-16', pagos: [ok('2026-09-20'), rech('2026-10-20')] }));
+    expect(e.abierta.debitoCortado).toEqual([{ baulera: 'Z1-001', desde: '2026-10', mesesSinDebito: 1, estimado: 100000 }]);
+  });
+});
