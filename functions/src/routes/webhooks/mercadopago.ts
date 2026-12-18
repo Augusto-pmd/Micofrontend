@@ -11,7 +11,7 @@ import { getPaymentDetail, getSubscriptionStatus, getPreapprovalDetail, setPreap
 import { markDebtPaid, getDebt } from '../../services/debts.service';
 import { invalidateRechazadosCache } from '../admin/pricing';
 import { programarBaja } from '../../services/bajas.service';
-import { procesarResuscripcion } from '../../services/pagoPendiente.service';
+import { procesarResuscripcion, alDiaPorDeudaPagada } from '../../services/pagoPendiente.service';
 import { registrarBajaSinFrenar } from '../../services/registroBajas.service';
 import { Reservation } from '../../models/reservation.model';
 
@@ -149,8 +149,15 @@ async function processWebhook(body: Record<string, unknown>): Promise<void> {
             entity: 'debt', entityId: debtId,
             detail: { baulera: debt?.bauleraCodigo || null, periodo: debt?.periodo || null, monto: paid.amount },
           });
+          // Si el link cubre el mes en curso y la baulera estaba «ocupada · pago pendiente», queda al
+          // día (misma regla que una transferencia). Nunca frena el aviso: la deuda ya quedó pagada.
+          let sinMarca: { baulera: string } | null = null;
+          if (debt) {
+            try { sinMarca = await alDiaPorDeudaPagada({ id: debtId, tipo: debt.tipo, bauleraCodigo: debt.bauleraCodigo, periodo: debt.periodo, periodos: debt.periodos }); }
+            catch (e) { console.warn(`[mp-webhook] DEUDA ${debtId}: no se pudo sacar la marca de pago pendiente`, e); }
+          }
           invalidateRechazadosCache(); // la baulera deja de titilar (mes pagado) al toque
-          console.log(`[mp-webhook] DEUDA ${debtId} PAGADA -> baulera al día`);
+          console.log(`[mp-webhook] DEUDA ${debtId} PAGADA${sinMarca ? ` -> ${sinMarca.baulera} sin pago pendiente (cubre el mes en curso)` : ''}`);
         } else {
           console.warn(`[mp-webhook] pago de DEUDA NO approved (status=${paid.status ?? '?'}) ref=${extRaw}`);
         }

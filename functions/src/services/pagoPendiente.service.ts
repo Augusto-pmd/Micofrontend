@@ -152,6 +152,33 @@ export async function marcarAlDia(roomId: string, actor: string, nota = ''): Pro
   return { baulera };
 }
 
+// UN LINK DE DEUDA PAGADO QUE CUBRE EL MES EN CURSO DEJA LA BAULERA AL DÍA, igual que una
+// transferencia (18/12/2026, caso A1-025: el cliente pagó noviembre y diciembre, la deuda quedó
+// pagada y la baulera seguía figurando «ocupada · pago pendiente desde noviembre»). Si el link
+// no llega al mes en curso, todavía debe: la marca sigue. No anula bajas ni toca Mercado Pago.
+// Devuelve la baulera si sacó la marca; null si no había nada que sacar. La llama el webhook.
+export async function alDiaPorDeudaPagada(d: { id: string; tipo?: string; bauleraCodigo?: string; periodo?: string; periodos?: string[] | null }, hoy: string = hoyAR()): Promise<{ baulera: string } | null> {
+  if (d.tipo !== 'mes_adeudado') return null;
+  const periodos = (d.periodos && d.periodos.length ? d.periodos : [d.periodo]).map((p) => String(p || ''));
+  if (!periodos.includes(hoy.slice(0, 7))) return null;
+  const code = canon(String(d.bauleraCodigo || ''));
+  if (!code) return null;
+  const snap = await rooms().where('pagoPendiente', '==', true).get();
+  const doc = snap.docs.find((x) => canon(codigoDe(x.data() as Record<string, unknown>)) === code);
+  if (!doc) return null;
+  const antes = await db.runTransaction(async (tx) => {
+    const s = await tx.get(doc.ref);
+    const r = (s.data() || {}) as Record<string, unknown>;
+    if (!s.exists || !r['pagoPendiente'] || r['status'] !== 'occupied') return null;
+    tx.update(doc.ref, { ...SIN_PAGO_PENDIENTE, updatedAt: new Date().toISOString() });
+    return r;
+  });
+  if (!antes) return null;
+  const baulera = codigoDe(antes);
+  await logAudit({ actor: 'cliente', via: 'mercadopago', action: 'pago_pendiente_resuelto', entity: 'storageRoom', entityId: doc.id, branchId: String(antes['branchId'] || '') || undefined, detail: { baulera, desde: antes['pagoPendienteDesde'] || null, motivo: antes['pagoPendienteMotivo'] || null, por: 'link de deuda pagado', deuda: d.id, meses: periodos } });
+  return { baulera };
+}
+
 // Genera el link de suscripción para quien YA ocupa la baulera. Un solo link vivo por baulera: si
 // había uno, primero se mata en Mercado Pago (si MP no lo confirma, no se genera otro).
 export async function generarLinkResuscripcion(p: { roomId: string; monto?: number; desde?: string; actor: string }, hoy: string = hoyAR()): Promise<Resuscripcion & { baulera: string }> {

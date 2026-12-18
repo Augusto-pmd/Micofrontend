@@ -39,7 +39,9 @@ import { TablaTarifas, tarifaDelMes, loadTablas } from './deudaCompleta.service'
 //    pago la paga (con atraso); una transferencia cargada por ese mes la saca del estudio. No
 //    cuenta a quien pagó por adelantado. No se puede marcar «pago pendiente» a mano: esa marca
 //    es solo para bauleras que figuran libres o bloqueadas.
-//  - Lo que sigue sin ver: una baulera ocupada sin NINGÚN débito ni transferencia en lo leído
+//  - Quien no tiene débito automático y pagó con un link de deuda sigue en el control aunque la
+//    baulera ya no esté marcada con pago pendiente: debe desde el mes siguiente al último que pagó.
+//  - Lo que sigue sin ver: una baulera ocupada sin NINGÚN débito, link ni transferencia en lo leído
 //    (no hay de dónde saber desde cuándo debe). Se listan aparte.
 // Qué NO ve: pagos hechos por fuera de Mercado Pago (efectivo) o que no nombran la baulera.
 export const DIAS_MISMA_CUOTA = 20;
@@ -76,6 +78,7 @@ export interface Cuota {
   pagada: string | null; via: 'debito' | 'link' | 'transferencia' | 'otro_pago' | null;
   motivo: string; email: string; baulera: string; subIds: string[];
   sinDebito: boolean;
+  delOcupante?: boolean; // mes sin débito generado para quien ocupa HOY (por su último link pagado)
 }
 
 export interface DeudaEst { id: string; tipo: string; status: string; bauleraCodigo: string; reservationId: string; email: string; periodo: string; periodos: string[]; paidAt: string | null; monto?: number }
@@ -326,7 +329,7 @@ export function armarEstudio(e: EntradaEstudio, diag = false, conHistorial = fal
     const room = roomPorCodigo.get(codigoDe(c));
     if (room) {
       if (room.status !== 'occupied') return false;
-      if (room.pagoPendiente) return true;
+      if (room.pagoPendiente || c.delOcupante) return true;
       if (res && room.reservationId && room.reservationId === res.id) return true;
       const mail = minus(room.tenantEmail);
       if (mail && c.email && mail === c.email) return true;
@@ -383,6 +386,35 @@ export function armarEstudio(e: EntradaEstudio, diag = false, conHistorial = fal
     }
     if (nuevas.length) { cuotas.push(...nuevas); cortadas.push({ baulera: r.space || code, desde: c.mes, cuotas: nuevas }); }
   }
+  // SIN DÉBITO Y SIN MARCA, pero pagó con un link de deuda (18/12/2026, caso A1-025): quien no tiene
+  // débito automático y paga con links no puede desaparecer del control cuando la baulera deja de
+  // estar marcada con pago pendiente. El último mes que pagó por link es el punto de partida.
+  // No aplica si ya tiene una suscripción activa (sus débitos se ven solos).
+  const conLinkPagado = new Set<string>();
+  for (const r of e.rooms) {
+    const code = canon(r.space);
+    if (r.status !== 'occupied' || r.pagoPendiente || !code || propias.has(code)) continue;
+    const venta = e.reservas.find((x) => x.id === r.reservationId);
+    if (venta && (venta.paymentMode === 'onetime' || (venta.status === 'active' && !!venta.mpPreapprovalId))) continue;
+    const asignada = ms(r.assignedAt);
+    const suyos = e.deudas.filter((d) => d.tipo === 'mes_adeudado' && d.status === 'paid' && !!d.paidAt && canon(d.bauleraCodigo) === code
+      && (!Number.isFinite(asignada) || ms(d.paidAt) >= asignada || (!!r.reservationId && d.reservationId === r.reservationId)));
+    const pagos = suyos.flatMap(periodosDe).filter((p) => /^\d{4}-\d{2}$/.test(p) && p <= mesHoy).sort();
+    if (!pagos.length) continue;
+    conLinkPagado.add(code);
+    const ultimo = pagos[pagos.length - 1];
+    let sinLeer = false;
+    for (let m = sigMes(ultimo); m <= mesHoy; m = sigMes(m)) if (e.mesesConError.includes(m)) sinLeer = true;
+    if (sinLeer) continue;
+    const especial = (r.priceOverride !== undefined && r.priceOverride !== null) || r.lockPrice === true;
+    const nuevas: Cuota[] = [];
+    for (let m = sigMes(ultimo); m <= mesHoy; m = sigMes(m)) {
+      if (cuotas.some((x) => x.mes === m && codigoDe(x) === code)) continue;
+      const monto = (especial ? Number(r.priceOverride ?? r.price) : tarifaDelMes(tablas, Number(r.areaM2) || 0, m)) || Number(r.price) || 0;
+      nuevas.push({ clave: `b:${code}`, vinculo: 'baulera', mes: m, vence: mediodia(`${m}-01`), monto, intentos: 0, rechazos: 0, pagada: null, via: null, motivo: 'debito_cortado', email: minus(r.tenantEmail), baulera: code, subIds: [], sinDebito: true, delOcupante: true });
+    }
+    if (nuevas.length) { cuotas.push(...nuevas); cortadas.push({ baulera: r.space || code, desde: ultimo, cuotas: nuevas }); }
+  }
   if (cortadas.length) {
     aplicarRecuperos(); // un link de deuda, una transferencia u otro pago por esos meses los paga
     // El mes que se pagó por transferencia no fue un débito fallido: sale del estudio.
@@ -393,7 +425,7 @@ export function armarEstudio(e: EntradaEstudio, diag = false, conHistorial = fal
     .filter((x) => x.mesesSinDebito > 0).sort((a, b) => b.estimado - a.estimado || a.baulera.localeCompare(b.baulera));
   // Ocupadas que el estudio no ve: sin ningún débito propio ni transferencia en lo leído.
   const conTransferencia = new Set(e.transferencias.map((x) => canon(x.bauleraCodigo)));
-  const ocupadasSinDato = e.rooms.filter((r) => r.status === 'occupied' && !r.pagoPendiente && !propias.has(canon(r.space)) && !conTransferencia.has(canon(r.space))).map((r) => r.space).sort();
+  const ocupadasSinDato = e.rooms.filter((r) => r.status === 'occupied' && !r.pagoPendiente && !propias.has(canon(r.space)) && !conTransferencia.has(canon(r.space)) && !conLinkPagado.has(canon(r.space))).map((r) => r.space).sort();
 
   const altasNoConcretadas = cuotas.filter(noConcretada);
   const validas = cuotas.filter((c) => !altasNoConcretadas.includes(c));

@@ -398,3 +398,35 @@ describe('historial de cobros por baulera (lo usa «Deuda completa» de la ficha
     expect(armarEstudio(datos()).historialPorBaulera).toBeUndefined();
   });
 });
+
+// Quien no tiene débito automático y paga con links de deuda no puede desaparecer del control
+// cuando la baulera deja de estar marcada con pago pendiente (caso A1-025, 18/12/2026).
+describe('sin débito automático y sin marca: el último link de deuda pagado es el punto de partida', () => {
+  const link = (x: Record<string, unknown> = {}) => ({ id: 'd1', tipo: 'mes_adeudado', status: 'paid', bauleraCodigo: 'Z1-001', reservationId: '', email: '', periodo: '2026-09', periodos: ['2026-09', '2026-10'], paidAt: '2026-10-18T12:00:00.000Z', monto: 240000, ...x });
+  const sala = (x: Partial<RoomEst> = {}) => room('Z1-001', { price: 120000, assignedAt: '2026-09-01T12:00:00.000Z', ...x });
+  it('pagó por link hasta octubre y no hubo nada más → debe noviembre y diciembre', () => {
+    const e = armarEstudio(entrada({ rooms: [sala()], deudas: [link()] }));
+    expect(e.abierta.deudores).toMatchObject([{ baulera: 'Z1-001', meses: 2, desde: '2026-11', hasta: '2026-12', total: 240000, nivel: 'en_mora', sigueAdentro: true, mesesSinDebito: 2 }]);
+    expect(e.calidad.ocupadasSinDato).toEqual([]);
+  });
+  it('si el link cubre hasta el mes en curso, no debe nada y no figura como «sin datos»', () => {
+    const e = armarEstudio(entrada({ rooms: [sala()], deudas: [link({ periodo: '2026-11', periodos: ['2026-11', '2026-12'], paidAt: '2026-12-18T12:39:00.000Z' })] }));
+    expect(e.abierta.cantidad).toBe(0);
+    expect(e.calidad.ocupadasSinDato).toEqual([]);
+  });
+  it('aunque la ficha se haya vuelto a asignar después, sigue siendo el mismo ocupante: no lo da por ido', () => {
+    const e = armarEstudio(entrada({ rooms: [sala({ assignedAt: '2026-12-04T12:00:00.000Z', reservationId: 'v1' })], reservas: [{ id: 'v1', status: 'active', mpPreapprovalId: '', bauleraCodigo: 'Z1-001', customerName: '', customerEmail: '' }], deudas: [link({ reservationId: 'v1' })] }));
+    expect(e.abierta.deudores).toMatchObject([{ meses: 2, nivel: 'en_mora', sigueAdentro: true }]);
+  });
+  it('un link pagado por un ocupante anterior no cuenta', () => {
+    const e = armarEstudio(entrada({ rooms: [sala({ assignedAt: '2026-11-20T12:00:00.000Z' })], deudas: [link()] }));
+    expect(e.abierta.cantidad).toBe(0);
+    expect(e.calidad.ocupadasSinDato).toEqual(['Z1-001']);
+  });
+  it('no aplica si ya tiene una suscripción activa (sus débitos se verán solos) ni si un mes no se pudo leer', () => {
+    const conSub = armarEstudio(entrada({ rooms: [sala({ reservationId: 'v1' })], reservas: [{ id: 'v1', status: 'active', mpPreapprovalId: 'sub-9', bauleraCodigo: 'Z1-001', customerName: '', customerEmail: '' }], deudas: [link()] }));
+    expect(conSub.abierta.cantidad).toBe(0);
+    const sinLeer = armarEstudio(entrada({ rooms: [sala()], deudas: [link()], mesesConError: ['2026-11'] }));
+    expect(sinLeer.abierta.cantidad).toBe(0);
+  });
+});
