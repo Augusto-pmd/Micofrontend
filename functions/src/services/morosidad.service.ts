@@ -687,3 +687,50 @@ export async function historialDeDebitos(hoy: string): Promise<{ porBaulera: Map
   const est = armarEstudio(e, false, true);
   return { porBaulera: new Map(Object.entries(est.historialPorBaulera || {})), mesesConError: e.mesesConError };
 }
+
+// ------------------------------------------------------------------ alertas de Inventario
+// 18/12/2026 (pedido Augusto: «decís que 14 bauleras nos deben pero solo veo 5 en violeta»). En
+// Inventario el violeta es «link de deuda enviado», y el aviso de débito rechazado se apagaba cuando
+// Mercado Pago pausaba la suscripción: los que más debían quedaban sin ninguna alerta. Ahora el
+// radar del plano suma a TODO el que debe según este estudio y sigue adentro.
+export interface DeudorInventario {
+  baulera: string; cliente: string; meses: number; desde: string; hasta: string; total: number; dias: number;
+  nivel: Nivel; primerMonto: number; motivo: string;
+}
+// PURO: los que deben y siguen ocupando la baulera (el que se fue no es de esa baulera hoy).
+export function deudoresDe(est: Estudio): DeudorInventario[] {
+  return est.abierta.deudores.filter((d) => d.sigueAdentro !== false).map((d) => {
+    const suyos = est.abierta.casos.filter((c) => c.baulera === d.baulera && c.sigueAdentro !== false).sort((a, b) => a.mes.localeCompare(b.mes));
+    return { baulera: d.baulera, cliente: d.cliente, meses: d.meses, desde: d.desde, hasta: d.hasta, total: d.total, dias: d.dias, nivel: d.nivel, primerMonto: suyos[0]?.monto ?? 0, motivo: suyos[0]?.motivo ?? '' };
+  });
+}
+// `completo: false` = algún mes no se pudo leer de Mercado Pago: quien lo use no debe marcar con eso.
+export async function deudoresParaInventario(hoy: string): Promise<{ deudores: DeudorInventario[]; completo: boolean }> {
+  const e = await cargarEntrada(MESES_LEIDOS_MIN, hoy, false);
+  return { deudores: deudoresDe(armarEstudio(e)), completo: e.mesesConError.length === 0 };
+}
+// PURO: suma los deudores al radar de cobros rechazados. No modifica lo que recibe.
+//  - Si la baulera ya tiene un rechazo vivo (Mercado Pago todavía reintenta), queda como está y se le
+//    agrega cuánto debe en total.
+//  - Si no, entra con `origen: 'morosidad'`: el plano la pinta como deuda firme.
+//  - `pagado(baulera, mes)`: el primer mes adeudado se pagó después de la última lectura → no entra.
+export function sumarDeudoresAlRadar(
+  rechazados: Array<Record<string, unknown>>, deudores: DeudorInventario[],
+  o: { pagado: (baulera: string, mes: string) => boolean; linkEnviado: (baulera: string) => boolean },
+): Array<Record<string, unknown>> {
+  const out = rechazados.map((r) => ({ ...r }));
+  const porBaulera = new Map(out.map((r) => [canon(String(r['baulera'] || '')), r]));
+  for (const d of deudores) {
+    const extra = { mesesAdeudados: d.meses, totalAdeudado: d.total, debeDesde: d.desde, nivel: d.nivel };
+    const vivo = porBaulera.get(canon(d.baulera));
+    if (vivo) { Object.assign(vivo, extra); continue; }
+    if (o.pagado(d.baulera, d.desde)) continue;
+    out.push({
+      baulera: d.baulera, m2: 0, cliente: d.cliente, email: '', subId: '', monto: d.primerMonto,
+      fechaRechazo: `${d.desde}-01`, periodo: d.desde, diasTranscurridos: d.dias, diasRestantes: 0, vencido: true,
+      mpEstado: 'deuda', mpDetalle: d.motivo, reintentos: null, deudaLinkEnviado: o.linkEnviado(d.baulera),
+      origen: 'morosidad', ...extra,
+    });
+  }
+  return out.sort((a, b) => String(a['baulera']).localeCompare(String(b['baulera'])));
+}

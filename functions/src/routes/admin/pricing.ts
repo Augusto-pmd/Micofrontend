@@ -6,8 +6,9 @@ import { getPricingByM2, recurringFor } from '../../services/pricing.service';
 import { FieldValue } from 'firebase-admin/firestore';
 import { updateSubscriptionAmount, updatePlanAmount, searchSubscriptions, searchSubscriptionsCached, invalidateSubsCache, getLastChargedMap, getLastChargeAttempt, findApprovedPaymentForPeriod, searchPlans, invalidatePlansCache, cancelSubscription, cancelPlan, MpSubscription } from '../../services/mercadopago.service';
 import { debtsByBaulera } from '../../services/debts.service';
-import { transferPeriodsByBaulera } from '../../services/transfer.service';
+import { transferPeriodsByBaulera, hoyAR } from '../../services/transfer.service';
 import { recordTariffSnapshot } from '../../services/deudaCompleta.service';
+import { deudoresParaInventario, sumarDeudoresAlRadar, DeudorInventario } from '../../services/morosidad.service';
 import { planKey } from '../../services/planCatalog.service';
 import { logAudit } from '../../services/audit.service';
 import { canon, codeOf } from '../../utils/bauleraCode'; // criterio ÚNICO de igualdad de código (unificación 30/07)
@@ -907,12 +908,19 @@ export function invalidateRechazadosCache(): void { _rechazadosCache = null; }
 // Cruce con DEUDAS (SPEC §5.5): la parte cara (llamadas a MP) se cachea; las DEUDAS se leen
 // FRESCAS en cada request. Así, apenas se paga un pago único la baulera deja de titilar, y
 // apenas se manda un link la baulera pasa a violeta — sin esperar los 10 min de cache.
-async function responderRechazadosConDeudas(res: Response, rechazadosRaw: Array<Record<string, unknown>>, revisadas: number, sinDato: number, cacheado: boolean): Promise<void> {
+async function responderRechazadosConDeudas(res: Response, rechazadosRaw: Array<Record<string, unknown>>, revisadas: number, sinDato: number, cacheado: boolean, deudores: DeudorInventario[] = [], morosidadLeida = false): Promise<void> {
   const [deudas, transferidos] = await Promise.all([debtsByBaulera(), transferPeriodsByBaulera()]);
   const keyOf = (b: unknown) => String(b || '').trim().toUpperCase();
-  const rechazados = rechazadosRaw
+  const vivos = rechazadosRaw
     .filter((r) => { const de = deudas.get(keyOf(r['baulera'])); const per = String(r['fechaRechazo'] || '').slice(0, 7); return !(per && (de?.pagadas.has(per) || transferidos.get(canon(String(r['baulera'] || '')))?.has(per))); })
     .map((r) => ({ ...r, periodo: String(r['fechaRechazo'] || '').slice(0, 7), deudaLinkEnviado: !!deudas.get(keyOf(r['baulera']))?.pendiente }));
+  // TODO EL QUE DEBE según el estudio de morosidad (18/12/2026): el aviso de arriba se apaga cuando
+  // Mercado Pago pausa la suscripción, justo cuando la deuda queda firme. Los links pagados y las
+  // transferencias se miran FRESCOS, así el que paga deja de titilar sin esperar la memoria.
+  const rechazados = sumarDeudoresAlRadar(vivos, deudores, {
+    pagado: (b, mes) => !!deudas.get(keyOf(b))?.pagadas.has(mes) || !!transferidos.get(canon(b))?.has(mes),
+    linkEnviado: (b) => !!deudas.get(keyOf(b))?.pendiente,
+  });
   const deudasPendientes: Array<Record<string, unknown>> = [];
   const deudasPagadas: Array<Record<string, unknown>> = [];
   deudas.forEach((estado, baulera) => {
@@ -947,13 +955,13 @@ async function responderRechazadosConDeudas(res: Response, rechazadosRaw: Array<
       });
     });
   } catch (e) { console.warn('[cobros-rechazados] gapsPendientes falló (sigo sin ellos):', e); }
-  res.json({ total: rechazados.length, plazoDias: PLAZO_REGULARIZAR_DIAS, revisadas, sinDato, rechazados, deudasPendientes, deudasPagadas, gapsPendientes, cacheado });
+  res.json({ total: rechazados.length, plazoDias: PLAZO_REGULARIZAR_DIAS, revisadas, sinDato, rechazados, deudasPendientes, deudasPagadas, gapsPendientes, cacheado, morosidadLeida });
 }
 pricingRouter.get('/cobros-rechazados/:branchId', verifyToken, requireStaff, async (req: Request, res: Response) => {
   try {
     if (req.query['refresh'] !== '1' && _rechazadosCache && Date.now() - _rechazadosCache.at < 10 * 60_000) {
-      const c = _rechazadosCache.data as { rechazadosRaw: Array<Record<string, unknown>>; revisadas: number; sinDato: number };
-      await responderRechazadosConDeudas(res, c.rechazadosRaw, c.revisadas, c.sinDato, true);
+      const c = _rechazadosCache.data as { rechazadosRaw: Array<Record<string, unknown>>; revisadas: number; sinDato: number; deudores?: DeudorInventario[]; morosidadLeida?: boolean };
+      await responderRechazadosConDeudas(res, c.rechazadosRaw, c.revisadas, c.sinDato, true, c.deudores || [], !!c.morosidadLeida);
       return;
     }
     const [allSubs, units, resIdToCode] = await Promise.all([
@@ -1027,8 +1035,13 @@ pricingRouter.get('/cobros-rechazados/:branchId', verifyToken, requireStaff, asy
       }));
     }
     rechazados.sort((a, b) => String(a['baulera']).localeCompare(String(b['baulera'])));
-    _rechazadosCache = { at: Date.now(), data: { rechazadosRaw: rechazados, revisadas: matched.length, sinDato } };
-    await responderRechazadosConDeudas(res, rechazados, matched.length, sinDato, false);
+    // Los que deben según Morosidad. Si esa lectura falla o queda incompleta, NO se marca con ella
+    // (mejor no titilar que titilar mal): el radar sigue con lo de siempre y lo avisa.
+    let deudores: DeudorInventario[] = []; let morosidadLeida = false;
+    try { const m = await deudoresParaInventario(hoyAR()); if (m.completo) { deudores = m.deudores; morosidadLeida = true; } }
+    catch (e) { console.warn('[cobros-rechazados] no se pudo leer la morosidad (sigo sin ella):', e instanceof Error ? e.message : e); }
+    _rechazadosCache = { at: Date.now(), data: { rechazadosRaw: rechazados, revisadas: matched.length, sinDato, deudores, morosidadLeida } };
+    await responderRechazadosConDeudas(res, rechazados, matched.length, sinDato, false, deudores, morosidadLeida);
   } catch (err) {
     console.error('GET /pricing-engine/cobros-rechazados error:', err);
     res.status(500).json({ error: 'No se pudo consultar los cobros rechazados' });

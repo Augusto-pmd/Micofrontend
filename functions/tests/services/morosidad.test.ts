@@ -1,4 +1,4 @@
-import { aIntento, armarCuotas, armarEstudio, EntradaEstudio, MpPago, RoomEst } from '../../src/services/morosidad.service';
+import { aIntento, armarCuotas, armarEstudio, deudoresDe, sumarDeudoresAlRadar, EntradaEstudio, MpPago, RoomEst } from '../../src/services/morosidad.service';
 
 // Datos INVENTADOS. Ningún nombre, mail ni baulera de un cliente real.
 const CTA = { id: '99', nombre: 'CORDIS' };
@@ -463,5 +463,54 @@ describe('el estudio dice lo mismo que la «Deuda completa» de la ficha', () =>
     const base = { tablas: [{ from: '2026-01-01', byM2: { 5: 100000 } }], pagos: [ok('2026-10-01')] };
     expect(armarEstudio(entrada({ ...base, rooms: [room('Z1-001', { pagoPendiente: true, pagoPendienteDesde: '2026-11-01', areaM2: '5', price: 90000, priceOverride: 90000 })] })).abierta.total).toBe(180000);
     expect(armarEstudio(entrada({ ...base, rooms: [room('Z1-001', { pagoPendiente: true, pagoPendienteDesde: '2026-11-01', areaM2: '7', price: 95000 })] })).abierta.total).toBe(190000);
+  });
+});
+
+// 18/12/2026: en Inventario solo titilaban las bauleras con link de deuda enviado (violeta). El aviso
+// de débito rechazado se apagaba cuando Mercado Pago pausaba la suscripción, y 8 deudores quedaban
+// sin ninguna alerta. Ahora el radar suma a todo el que debe según este estudio.
+describe('alertas de Inventario: todo el que debe según Morosidad', () => {
+  const z3 = { external_reference: 'MiContainer Baulera Z1-003', point_of_interaction: { type: 'SUBSCRIPTIONS', transaction_data: { subscription_id: 'sub-3' } } };
+  const est = () => armarEstudio(entrada({
+    rooms: [room('Z1-001', { price: 120000 }), room('Z1-002'), room('Z1-003', { status: 'available' })],
+    pagos: [
+      ok('2026-07-01'), rech('2026-08-01'),                               // Z1-001: agosto rechazado y nunca más un débito → 5 meses
+      ok('2026-10-01', z2), rech('2026-11-01', z2), ok('2026-12-01', z2), // Z1-002: debe noviembre
+      ok('2026-09-01', z3), rech('2026-10-01', z3),                       // Z1-003: se fue debiendo
+    ],
+  }));
+  const sinPagos = { pagado: () => false, linkEnviado: () => false };
+
+  it('lista a los que deben y siguen adentro, con meses, total y desde cuándo; no al que se fue', () => {
+    expect(deudoresDe(est())).toEqual([
+      { baulera: 'Z1-001', cliente: 'Cliente de prueba', meses: 5, desde: '2026-08', hasta: '2026-12', total: 580000, dias: 137, nivel: 'mora_grave', primerMonto: 100000, motivo: 'Fondos insuficientes' },
+      { baulera: 'Z1-002', cliente: 'Cliente de prueba', meses: 1, desde: '2026-11', hasta: '2026-11', total: 100000, dias: 45, nivel: 'en_mora', primerMonto: 100000, motivo: 'Fondos insuficientes' },
+    ]);
+  });
+  it('suma al radar a quien debe y no tiene un rechazo vivo: titila aunque Mercado Pago ya no intente', () => {
+    const r = sumarDeudoresAlRadar([], deudoresDe(est()), sinPagos);
+    expect(r.map((x) => x['baulera'])).toEqual(['Z1-001', 'Z1-002']);
+    expect(r[0]).toMatchObject({ baulera: 'Z1-001', origen: 'morosidad', mesesAdeudados: 5, totalAdeudado: 580000, debeDesde: '2026-08', nivel: 'mora_grave', monto: 100000, periodo: '2026-08', vencido: true, diasTranscurridos: 137, deudaLinkEnviado: false, subId: '' });
+  });
+  it('si la baulera ya tiene un rechazo vivo, lo deja como está y le agrega cuánto debe en total', () => {
+    const vivo = { baulera: 'Z1-002', subId: 's2', monto: 100000, reintentos: 2, fechaRechazo: '2026-11-01', vencido: false, diasRestantes: 4 };
+    const r = sumarDeudoresAlRadar([vivo], deudoresDe(est()), sinPagos);
+    expect(r).toHaveLength(2);
+    const z = r.find((x) => x['baulera'] === 'Z1-002')!;
+    expect(z).toMatchObject({ subId: 's2', reintentos: 2, vencido: false, mesesAdeudados: 1, totalAdeudado: 100000 });
+    expect(z['origen']).toBeUndefined();
+    expect(vivo).not.toHaveProperty('mesesAdeudados'); // no modifica lo que recibe (va a la memoria del servidor)
+  });
+  it('compara el código sin importar el formato (A2-25 = A2-025)', () => {
+    const r = sumarDeudoresAlRadar([{ baulera: 'Z1-1', subId: 's1', reintentos: 4 }], deudoresDe(est()), sinPagos);
+    expect(r.filter((x) => String(x['baulera']).replace(/\D/g, '') === '11')).toHaveLength(1);
+  });
+  it('no suma al que pagó después de la última lectura, y avisa si ya tiene un link enviado', () => {
+    const d = deudoresDe(est());
+    expect(sumarDeudoresAlRadar([], d, { pagado: (b, m) => b === 'Z1-002' && m === '2026-11', linkEnviado: () => false }).map((x) => x['baulera'])).toEqual(['Z1-001']);
+    expect(sumarDeudoresAlRadar([], d, { pagado: () => false, linkEnviado: (b) => b === 'Z1-001' })[0]['deudaLinkEnviado']).toBe(true);
+  });
+  it('sin deudores devuelve el radar igual, ordenado', () => {
+    expect(sumarDeudoresAlRadar([{ baulera: 'B' }, { baulera: 'A' }], [], sinPagos).map((x) => x['baulera'])).toEqual(['A', 'B']);
   });
 });
