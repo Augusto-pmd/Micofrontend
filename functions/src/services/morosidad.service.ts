@@ -263,6 +263,14 @@ export function armarEstudio(e: EntradaEstudio, diag = false, conHistorial = fal
   const reservaDe = (c: Cuota): ReservaEst | undefined => c.subIds.map((s) => reservaPorSub.get(s)).find(Boolean);
   const codigoDe = (c: Cuota): string => { const r = reservaDe(c); return (r && r.status === 'active' && r.bauleraCodigo ? canon(r.bauleraCodigo) : '') || c.baulera || (r ? canon(r.bauleraCodigo || '') : ''); };
 
+  // PRECIO DE UN MES SIN DÉBITO, igual que en la «Deuda completa» de la ficha: la tarifa de la medida
+  // vigente ESE mes; el precio de la ficha si es especial o si no hay tarifa de ese mes.
+  const tablas = e.tablas || [];
+  const precioDelMes = (r: RoomEst, m: string): number => {
+    const especial = (r.priceOverride !== undefined && r.priceOverride !== null) || r.lockPrice === true;
+    return (especial ? Number(r.priceOverride ?? r.price) : tarifaDelMes(tablas, Number(r.areaM2) || 0, m)) || Number(r.priceOverride ?? r.price) || 0;
+  };
+
   // Meses adeudados de las bauleras con pago pendiente que Mercado Pago ya no intenta cobrar.
   for (const r of e.rooms) {
     if (r.status !== 'occupied' || !r.pagoPendiente || !r.pagoPendienteDesde) continue;
@@ -271,7 +279,7 @@ export function armarEstudio(e: EntradaEstudio, diag = false, conHistorial = fal
       if (m < '2000-01' || cuotas.some((c) => c.mes === m && codigoDe(c) === code)) continue;
       const vence = m === String(r.pagoPendienteDesde).slice(0, 7) ? mediodia(String(r.pagoPendienteDesde).slice(0, 10)) : mediodia(`${m}-01`);
       if (vence > hoyIso) continue;
-      cuotas.push({ clave: `b:${code}`, vinculo: 'baulera', mes: m, vence, monto: Number(r.priceOverride ?? r.price) || 0, intentos: 0, rechazos: 0, pagada: null, via: null, motivo: 'sin_debito', email: minus(r.tenantEmail), baulera: code, subIds: [], sinDebito: true });
+      cuotas.push({ clave: `b:${code}`, vinculo: 'baulera', mes: m, vence, monto: precioDelMes(r, m), intentos: 0, rechazos: 0, pagada: null, via: null, motivo: 'sin_debito', email: minus(r.tenantEmail), baulera: code, subIds: [], sinDebito: true });
     }
   }
 
@@ -282,7 +290,10 @@ export function armarEstudio(e: EntradaEstudio, diag = false, conHistorial = fal
   const impagasPorFecha = (): Cuota[] => cuotas.filter((x) => !x.pagada).sort((a, b) => ms(a.vence) - ms(b.vence));
   const periodosDe = (x: DeudaEst): string[] => (x.periodos && x.periodos.length ? x.periodos : [x.periodo]);
   const deudaDe = (x: DeudaEst, c: Cuota): boolean => {
-    if (!(x.tipo === 'mes_adeudado' && x.status === 'paid' && !!x.paidAt) || ms(x.paidAt) < ms(c.vence) - DIA_MS) return false;
+    if (!(x.tipo === 'mes_adeudado' && x.status === 'paid' && !!x.paidAt)) return false;
+    // Un link pagado ANTES no paga un débito que Mercado Pago intentó después. Pero en un mes SIN
+    // débito la fecha de vencimiento es nominal (el día en que solía debitarse): ahí vale el mes.
+    if (!c.sinDebito && ms(x.paidAt) < ms(c.vence) - DIA_MS) return false;
     const code = codigoDe(c); const res = reservaDe(c);
     return (!!code && canon(x.bauleraCodigo) === code) || (!!res && !!x.reservationId && x.reservationId === res.id) || (!!c.email && minus(x.email) === c.email);
   };
@@ -360,7 +371,6 @@ export function armarEstudio(e: EntradaEstudio, diag = false, conHistorial = fal
     const code = codigoDe(c); if (!code || sigue(c) !== true) continue;
     propias.set(code, [...(propias.get(code) || []), c]);
   }
-  const tablas = e.tablas || [];
   const cortadas: Array<{ baulera: string; desde: string; cuotas: Cuota[] }> = [];
   for (const [code, lista] of propias) {
     const r = roomPorCodigo.get(code);
@@ -373,7 +383,6 @@ export function armarEstudio(e: EntradaEstudio, diag = false, conHistorial = fal
     for (let m = sigMes(c.mes); m <= mesHoy; m = sigMes(m)) if (e.mesesConError.includes(m)) sinLeer = true;
     if (sinLeer) continue;
     const diaDebito = Number(diaAR(c.vence).slice(8, 10));
-    const especial = (r.priceOverride !== undefined && r.priceOverride !== null) || r.lockPrice === true;
     const nuevas: Cuota[] = [];
     for (let m = sigMes(c.mes); m <= mesHoy; m = sigMes(m)) {
       if (cuotas.some((x) => x.mes === m && codigoDe(x) === code)) continue;
@@ -381,7 +390,7 @@ export function armarEstudio(e: EntradaEstudio, diag = false, conHistorial = fal
       const dia = Math.min(diaDebito, new Date(Date.UTC(y, mm, 0)).getUTCDate());
       const vence = mediodia(`${m}-${String(dia).padStart(2, '0')}`);
       if (vence > hoyIso && m !== mesHoy) continue;
-      const monto = (especial ? Number(r.priceOverride ?? r.price) : tarifaDelMes(tablas, Number(r.areaM2) || 0, m)) || Number(r.price) || c.monto;
+      const monto = precioDelMes(r, m) || c.monto;
       nuevas.push({ clave: c.clave, vinculo: c.vinculo, mes: m, vence: vence > hoyIso ? mediodia(`${m}-01`) : vence, monto, intentos: 0, rechazos: 0, pagada: null, via: null, motivo: 'debito_cortado', email: c.email, baulera: c.baulera, subIds: [...c.subIds], sinDebito: true });
     }
     if (nuevas.length) { cuotas.push(...nuevas); cortadas.push({ baulera: r.space || code, desde: c.mes, cuotas: nuevas }); }
@@ -406,11 +415,10 @@ export function armarEstudio(e: EntradaEstudio, diag = false, conHistorial = fal
     let sinLeer = false;
     for (let m = sigMes(ultimo); m <= mesHoy; m = sigMes(m)) if (e.mesesConError.includes(m)) sinLeer = true;
     if (sinLeer) continue;
-    const especial = (r.priceOverride !== undefined && r.priceOverride !== null) || r.lockPrice === true;
     const nuevas: Cuota[] = [];
     for (let m = sigMes(ultimo); m <= mesHoy; m = sigMes(m)) {
       if (cuotas.some((x) => x.mes === m && codigoDe(x) === code)) continue;
-      const monto = (especial ? Number(r.priceOverride ?? r.price) : tarifaDelMes(tablas, Number(r.areaM2) || 0, m)) || Number(r.price) || 0;
+      const monto = precioDelMes(r, m);
       nuevas.push({ clave: `b:${code}`, vinculo: 'baulera', mes: m, vence: mediodia(`${m}-01`), monto, intentos: 0, rechazos: 0, pagada: null, via: null, motivo: 'debito_cortado', email: minus(r.tenantEmail), baulera: code, subIds: [], sinDebito: true, delOcupante: true });
     }
     if (nuevas.length) { cuotas.push(...nuevas); cortadas.push({ baulera: r.space || code, desde: ultimo, cuotas: nuevas }); }

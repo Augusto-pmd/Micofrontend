@@ -430,3 +430,38 @@ describe('sin débito automático y sin marca: el último link de deuda pagado e
     expect(sinLeer.abierta.cantidad).toBe(0);
   });
 });
+
+// Diferencias halladas al comparar las 159 fichas contra el estudio con datos reales (18/12/2026).
+describe('el estudio dice lo mismo que la «Deuda completa» de la ficha', () => {
+  it('caso real A3-008: pagó el mes por link ANTES del día de su débito → no debe', () => {
+    const e = armarEstudio(entrada({
+      hoy: '2026-12-18',
+      pagos: [ok('2026-10-12'), ok('2026-11-12')], // en diciembre Mercado Pago no intentó (débito pausado)
+      deudas: [{ id: 'd1', tipo: 'mes_adeudado', status: 'paid', bauleraCodigo: 'Z1-001', reservationId: '', email: '', periodo: '2026-12', periodos: [], paidAt: '2026-12-10T13:43:00.000Z', monto: 100000 }],
+    }));
+    expect(e.abierta.cantidad).toBe(0);
+    expect(e.abierta.debitoCortado).toEqual([]);
+  });
+  it('un link pagado antes sigue sin pagar una cuota que Mercado Pago SÍ intentó debitar después', () => {
+    const e = armarEstudio(entrada({
+      hoy: '2026-12-18',
+      pagos: [ok('2026-11-12'), rech('2026-12-12'), rech('2026-12-15')],
+      deudas: [{ id: 'd1', tipo: 'mes_adeudado', status: 'paid', bauleraCodigo: 'Z1-001', reservationId: '', email: '', periodo: '2026-12', periodos: [], paidAt: '2026-12-05T13:00:00.000Z', monto: 100000 }],
+    }));
+    expect(mesDe(e, '2026-12').sinPagar).toBe(1);
+  });
+  it('caso real A1-010: los meses de una baulera con pago pendiente valen la tarifa de CADA mes', () => {
+    const e = armarEstudio(entrada({
+      rooms: [room('Z1-001', { pagoPendiente: true, pagoPendienteDesde: '2026-11-01', areaM2: '5', price: 120000 })],
+      tablas: [{ from: '2026-01-01', byM2: { 5: 100000 } }, { from: '2026-12-01', byM2: { 5: 130000 } }],
+      pagos: [ok('2026-09-01'), ok('2026-10-01')],
+    }));
+    expect(e.meses.filter((m) => m.sinPagar).map((m) => [m.mes, m.montoSinPagar])).toEqual([['2026-11', 100000], ['2026-12', 130000]]);
+    expect(e.abierta.total).toBe(230000);
+  });
+  it('con precio especial, o sin tarifa de ese mes, vale el precio de la ficha', () => {
+    const base = { tablas: [{ from: '2026-01-01', byM2: { 5: 100000 } }], pagos: [ok('2026-10-01')] };
+    expect(armarEstudio(entrada({ ...base, rooms: [room('Z1-001', { pagoPendiente: true, pagoPendienteDesde: '2026-11-01', areaM2: '5', price: 90000, priceOverride: 90000 })] })).abierta.total).toBe(180000);
+    expect(armarEstudio(entrada({ ...base, rooms: [room('Z1-001', { pagoPendiente: true, pagoPendienteDesde: '2026-11-01', areaM2: '7', price: 95000 })] })).abierta.total).toBe(190000);
+  });
+});
